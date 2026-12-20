@@ -1,0 +1,8 @@
+*
+!global.json
+!nuget.config
+!Directory.*.props
+!.editorconfig
+!src/
+src/**/bin/
+src/**/obj/

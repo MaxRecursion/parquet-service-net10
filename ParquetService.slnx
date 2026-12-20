@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="src/ParquetService/ParquetService.csproj" />
+  <Project Path="tests/ParquetService.Tests/ParquetService.Tests.csproj" />
+</Solution>

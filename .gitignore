@@ -1,0 +1,17 @@
+# Pinned tools, SDK, NuGet cache and cluster state
+.tools/
+# Port reference material (Python source and specs); never committed
+.port/
+**/bin/
+**/obj/
+TestResults/
+# Generated data and scratch output
+data/
+.work/
+*.parquet
+.DS_Store
+.vs/
+.idea/
+*.user
+__pycache__/
+*.pyc

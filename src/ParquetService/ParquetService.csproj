@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <AssemblyName>parquet-service</AssemblyName>
+    <RootNamespace>ParquetService</RootNamespace>
+    <Version>0.1.0</Version>
+    <RuntimeIdentifiers>linux-arm64;linux-x64</RuntimeIdentifiers>
+    <SelfContained>false</SelfContained>
+  </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="Convert/*.tsv" />
+    <EmbeddedResource Include="Convert/CodecTables/*.zlib" />
+    <PackageReference Include="DuckDB.NET.Data.Full" />
+    <InternalsVisibleTo Include="ParquetService.Tests" />
+  </ItemGroup>
+</Project>

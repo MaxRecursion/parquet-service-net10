@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/ParquetService/ParquetService.csproj" />
+    <PackageReference Include="xunit.v3" />
+    <Using Include="Xunit" />
+    <Using Include="ParquetService.Convert" />
+    <EmbeddedResource Include="codec-golden.tsv.gz" />
+    <None Update="*.tsv;*.xlsx" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

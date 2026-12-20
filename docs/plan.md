@@ -1,0 +1,329 @@
+# Parquet conversion service on .NET 10: plan
+
+Status: approved 2026-12-19. Port of the Python service at MaxRecursion/parquet-service, commit `4d52b4b`, which stays as it is. See Progress and Not verified at the end.
+
+## 0. Decisions made before phase a (2026-12-19)
+
+1. **Plan approved** as written below.
+2. **Repository:** `MaxRecursion/parquet-service-net10`, public, local folder `~/parquet-service-net10`. The name `parquet-service-dotnet` was already taken by a separate, earlier attempt (a private, empty GitHub repository and an uncommitted local folder). That attempt is left untouched.
+3. **Downloads approved:** .NET SDK 10.0.405 into `.tools/dotnet` (sha512 from Microsoft's `releases.json`), the locked NuGet packages, and the two .NET images.
+4. **Who writes the code:** Codex (gpt-6.3-astra) writes each phase from a self-contained brief. Claude verifies every phase (reads the code and reruns every check) before committing and pushing it.
+5. **Reference material** for the port lives in the git-ignored `.port/` folder: the Python source at `4d52b4b`, the three port specs (`spec-api.md`, `spec-lifecycle.md`, `spec-converter.md`, with exact SQL, regexes, codes and messages and their .NET notes), Python's text-codec table and the Python OpenAPI document. It is never committed or shipped.
+
+## 1. What stays exactly the same
+
+- **The HTTP contract:**
+  - paths, methods, status codes and headers;
+  - problem+json bodies: the same keys, the 19 codes, and the titles, details and hints word for word;
+  - Retry-After rules and Idempotency-Key semantics;
+  - every check runs before the first body read, so no `100 Continue` goes out before a rejection;
+  - 16 MiB multipart parts to S3.
+- **Postgres:**
+  - the same tables and DDL;
+  - every SQL statement copied verbatim;
+  - advisory lock 714128;
+  - the token-bucket statement;
+  - lease 90 s, renewed every 30 s;
+  - claim, finish, resend, retention and orphan sweeps;
+  - job timeouts of 900 s and 1500 s.
+- **RabbitMQ:**
+  - quorum queue `conversions` with delivery limit 5 and DLQ `conversions.dead`;
+  - topic exchange `parquet.events`;
+  - the payload `{job_id}` with `x-correlation-id`, `traceparent` and `tracestate`;
+  - the outbox relay with publisher confirms, mandatory publishing and `FOR UPDATE SKIP LOCKED`.
+- **The converter:**
+  - the pipeline and the type rules, with DuckDB patterns anchored using `\z` and ASCII digits. Type options accept Unicode decimal digits.
+  - the DuckDB `SET` statements in the same order, and the same `read_csv` and `COPY` statements;
+  - Parquet with zstd and the same KV_METADATA keys;
+  - error codes and messages, and the report JSON.
+- **Telemetry:** the eight metric names, span names and attributes, JSON log fields and the fixed messages. `deploy/compose` dashboards and alerts are reused unchanged.
+- **Infrastructure, with the same pins:**
+  - Postgres 18;
+  - RabbitMQ 4.4.2;
+  - SeaweedFS `weed mini`;
+  - otel-lgtm 0.44.0;
+  - Compose;
+  - kind v0.33.0, Helm v4.3.3, kubectl v1.36.8;
+  - KEDA;
+  - Traefik v3.8.3 with Gateway API.
+- **The four architecture rules and the ten proofs.**
+
+## 2. What changes
+
+| Python | .NET 10 |
+|---|---|
+| FastAPI + uvicorn | ASP.NET Core minimal API on Kestrel; the upload is read from `HttpRequest.BodyReader`, never bound |
+| SQLAlchemy Core + psycopg 3 | Npgsql with `NpgsqlDataSource` and plain SQL (no ORM, no Dapper) |
+| Alembic | numbered `migrations/NNNN_name.up.sql` / `.down.sql`, applied by `parquet-service migrate` under an advisory lock and recorded in `schema_migrations` |
+| aio-pika | RabbitMQ.Client 7 (async API, confirm tracking) |
+| boto3 | AWSSDK.S3 4 (path style, checksums `WHEN_REQUIRED`, explicit region and timeouts) |
+| duckdb (Python) 2.0.1 | DuckDB.NET.Data.Full 2.0.1, which bundles the official DuckDB **v2.0.1** for linux-x64 and linux-arm64 |
+| openpyxl + defusedxml | a hand-written streaming XLSX reader: `ZipArchive` + `XmlReader` with `DtdProcessing.Prohibit` and no resolver, and size-counting streams against zip bombs |
+| Python's byte scanner for the JSON envelope | the same scanner in C#, decoding base64 incrementally. System.Text.Json can't stream one 700 MB string token, so it can't be used for `data` (rule 4) |
+| Python's `csv` module | a small CSV state machine that reproduces the same error messages and source line numbers |
+| opentelemetry-python | OpenTelemetry .NET with the AspNetCore instrumentation and Npgsql.OpenTelemetry. HttpClient spans and runtime metrics use .NET's built-in sources |
+| ruff + mypy --strict | `Nullable` on, `TreatWarningsAsErrors`, `AnalysisLevel=latest-recommended`, `EnforceCodeStyleInBuild`, `dotnet format --verify-no-changes` |
+| uv.lock | Central Package Management with transitive pinning, `packages.lock.json`, `dotnet restore --locked-mode`, and `global.json` pinning SDK 10.0.405 with `rollForward: disable` |
+| pytest | xunit.v3 on Microsoft Testing Platform; the unit tests and the Compose integration tests are both ported |
+| Python proof scripts, `gen_data.py` | .NET 10 file-based apps (`dotnet run scripts/proof_kind.cs`) plus the existing bash scripts. The new repository needs no Python |
+| `python:3.14.11-slim-trixie` | build image `dotnet/sdk:10.0.405-noble`; runtime image `dotnet/aspnet:10.0.16-noble` |
+
+## 3. Versions (looked up 2026-12-19; exact pins)
+
+| item | pin | note |
+|---|---|---|
+| .NET SDK | 10.0.405 (2026-12-08) | .NET 10 is LTS until 2028-11-14. .NET 11 is STS and ends the same day, so it has no advantage |
+| .NET / ASP.NET Core runtime | 10.0.16 (2026-12-08) | a security release (23 CVEs, including ZIP entry-size validation, which matters for XLSX) |
+| build image | `mcr.microsoft.com/dotnet/sdk:10.0.405-noble@sha256:75e4e163eab3277548a21815b44d3ac4aef3ecfd86150ab7543ba9074555dc2e` | cross-builds for each architecture with `--platform=$BUILDPLATFORM` and `dotnet publish -a $TARGETARCH`; Microsoft doesn't support .NET under QEMU |
+| runtime image | `mcr.microsoft.com/dotnet/aspnet:10.0.16-noble@sha256:48d998547a4ababd526e52f9d11420393ca8671648025978813ec7f46feae8b4` | Ubuntu 24.04 with a shell; see §4.1 |
+| Npgsql, Npgsql.OpenTelemetry | 10.0.4 | 11.0.0 would replace ASP.NET Core 10's own Microsoft.Extensions 10.x libraries with 11.0 versions |
+| RabbitMQ.Client | 7.3.1 (2026-12-15) | 7.2.x is end of life, and 7.3.0 fixed amqps hostname checks |
+| AWSSDK.S3, AWSSDK.Core | 4.1.100.2 (2026-12-18) | very new; fallback 4.1.4.4 / 4.1.4 if it misbehaves with SeaweedFS |
+| DuckDB.NET.Data.Full, DuckDB.NET.Bindings.Full | 2.0.1 (2026-12-13) | bundles DuckDB v2.0.1; pins Apache.Arrow 23.0.0 |
+| OpenTelemetry, .Extensions.Hosting, .Exporter.OpenTelemetryProtocol, .Instrumentation.AspNetCore | 1.22.0 | fallback 1.21.0 |
+| Microsoft.AspNetCore.OpenApi | 10.0.16 | the `/openapi.json` document |
+| Swashbuckle.AspNetCore.SwaggerUI | 11.0.1 | the `/docs` page, like FastAPI's; no dependencies |
+| xunit.v3 | 4.0.4 | runs on Microsoft Testing Platform v2 (set in `global.json`) |
+| actions/setup-dotnet | v6.1.0 @ `0f4a354dd5547a28c70b7853dbd95d5b67886e73` | pinned by SHA like the other actions |
+
+nuget.org's vulnerability data (updated 2026-12-19) lists no advisory for any pinned version. Image digests can change when Microsoft rebuilds a tag; the Dockerfile pins the digest, so builds don't change silently.
+
+## 4. Where I'm choosing for you or departing from the Python version
+
+1. **Runtime image with a shell, not "chiseled".** `aspnet:10.0.16-noble-chiseled-extra` is smaller (73 vs 98 MB compressed) and has no shell or package manager. But the runbook and proofs run `sh`, `cat` and `/proc` probes inside containers, and "easy to debug" comes first. The image runs as uid 10001 on port 8000, overriding .NET's defaults of 1654 and 8080, so Helm and Compose need no new ports.
+2. **One executable** `parquet-service` with subcommands `api | worker | housekeeper | admin | migrate | convert | healthcheck`:
+   - The worker still runs the converter as a child process (`parquet-service convert …`). That keeps DuckDB's native memory out of the worker and lets a timeout kill it. `jobs.command` stores that command.
+   - `healthcheck` replaces Compose's `python -c urllib…` probe.
+   - `admin objects PREFIX` replaces the Python one-liners the kind proofs ran inside the pod.
+3. **Code size.** I estimate about **5,000 lines of C#** in `src/`, against the brief's 2,500 aim (Python is at 2,723). Most of the growth is the hand-written CSV, JSON and XLSX readers and the Python compatibility pieces: the codec-name table, Python-style float text, `repr` quoting and casefolding. I will report the real number.
+4. **Four Python bugs fixed.** Each has a test and a recorded reason.
+   - Non-text codecs (`encoding=base64`, `rot13`, `hex` …) pass validation today and then crash the converter; they become `invalid_option`.
+   - XLSX files with a chartsheet only, no worksheet, or broken structure report `xlsx_invalid` instead of `internal_error`.
+   - A DOCTYPE anywhere in XLSX XML is rejected; defusedxml allowed one without entities.
+   - Date and timestamp casts use the same ISO shape and validity checks as inference and validation, so custom-format values such as `2024-31-01` with `%Y-%d-%m` no longer crash COPY.
+5. **Differences Kestrel and the .NET libraries force, kept small and documented:**
+   - **XLSX-11.** Reject prepended data, bzip2/lzma/zstd entries and wrong EOCD entry counts or disk numbers as `xlsx_invalid` because ZipArchive cannot read them and Excel never writes them.
+   - **XLSX-13.** On the selected worksheet without a dimension, report the first error in stream order because openpyxl's full preliminary parse would double the work. For other worksheets, read through the dimension or to the end if absent.
+   - **XLSX validation scope.** .NET checks XML well-formedness, DTDs, CRCs and sizes as it reads the parts openpyxl parses, reading fully only what conversion needs. Openpyxl builds objects for `workbook.xml` (`calcPr`, `definedNames`), docProps fields, chartsheets and drawings, and all rich-text attributes. It also checks dimensions and parts in its own order. Some workbooks Python rejects or crashes on (`internal_error`) therefore convert in .NET, or fail with a different message. ZIP libraries also handle encryption flags and bad central-directory offsets differently.
+   - **Command line and internal errors.** Rare argparse forms (`-=` tokens with spaces and some short-help forms) can change whether an option is accepted. Empty `--input`, directory inputs and invalid limit environment variables still exit 3 but may name a .NET exception. With empty `--output`, .NET reports an internal error (exit 3) where Python crashes without a report (exit 1). The worker always supplies valid paths, so these path cases affect manual use only.
+   - **where-frames-uninformative.** Keep the six innermost frames with file names to show the failing application code. Omit messages and values to keep diagnostics safe.
+   - **Encodings (user decision, 2026-12-19).** Support Python's 15 table-based multibyte codecs listed in Progress. Generate strict decode tables from CPython 3.14.11 to preserve exact mappings, error offsets and incremental decoding across 8,192-byte windows. Load each embedded table only on first use. The following 14 codecs still return `invalid_option`.
+     - `iso2022_jp` uses stateful escape sequences to switch character sets.
+     - `iso2022_jp_1` uses stateful escapes for additional Japanese character sets.
+     - `iso2022_jp_2` uses stateful escapes for multiple languages.
+     - `iso2022_jp_2004` uses stateful escapes for the 2004 Japanese repertoire.
+     - `iso2022_jp_3` uses stateful escapes for JIS X 0213.
+     - `iso2022_jp_ext` uses stateful escapes for extended character sets.
+     - `iso2022_kr` uses stateful designation and shifts for Korean text.
+     - `hz` uses stateful tilde escapes to switch between ASCII and Chinese text.
+     - `utf-7` requires algorithmic decoding of shifted Base64 runs.
+     - `idna` transforms domain labels and depends on domain-name rules.
+     - `punycode` is an algorithmic encoding of a whole string.
+     - `unicode-escape` interprets Python string-literal escapes.
+     - `raw-unicode-escape` interprets Unicode escapes in Latin-1 data.
+     - `undefined` deliberately fails to decode text.
+   - Kestrel keeps its 240 B/s minimum upload rate (uvicorn has none) and treats a slower upload as a disconnect. The slow-upload proof sends 8 KiB/s.
+   - After rejecting a request whose body hasn't been read, Kestrel waits up to 5 s for the rest of the body before closing; uvicorn closes at once. The client gets the response first either way.
+   - Signal exits appear as 128+n (137 for SIGKILL) instead of Python's negative numbers; the runbook is updated.
+   - RabbitMQ.Client's confirm tracking adds an `x-dotnet-pub-seq-no` header to each message. The app ignores it, and a message still means only "look at this job". The relay doesn't subscribe to RabbitMQ.Client's own tracing, so the stored trace context is kept.
+   - A URL with a trailing slash gives 404 instead of Starlette's 307 redirect. Job ids are matched with a strict regex, not `{id:guid}`, which accepts braces.
+   - `DATABASE_URL` becomes a plain `postgresql://` URL.
+   - Kestrel's 30 MB default body limit is switched off, and the app enforces `MAX_UPLOAD_BYTES` itself.
+   - Header bytes are decoded as Latin-1 as in Starlette, and the query string is parsed by a small parser that keeps duplicates, because `Request.Query` merges them.
+6. **Kept exactly, where .NET differs by default:**
+   - UUIDv7 job ids are generated monotonically (`Guid.CreateVersion7` is random within a millisecond), so history order matches.
+   - Timestamps are written with microseconds.
+   - JSON field names stay snake_case, and non-ASCII characters are not escaped.
+   - Problem titles are copied from Python ("Content Too Large", "Unprocessable Content").
+   - Startup fails fast if Postgres is unreachable.
+   - **XLSX memory.** Both readers retain the shared-string table, a known gap in rule 4. .NET UTF-16 strings use about 2.2× Python's memory for Latin-1 text. Building a very large cell takes about 4 bytes per character in .NET versus 2 in Python. `XLSX_MAX_UNCOMPRESSED_BYTES` bounds the expanded workbook. The 1,048,576-character data row limit applies after cells are read.
+   - With `header=true`, the first nonempty CSV record stays in memory for name validation, SQL and the Parquet schema. Like Python, this can retain a file-sized header and multiple copies of its names. The data row character limit does not apply to headers.
+7. **Shutdown and memory:**
+   - The worker's host shutdown timeout is 1190 s; .NET's default of 30 s would cut off the 1200 s drain.
+   - All processes use workstation, non-concurrent GC. The API's 300 MB limit (proof 3) is measured, not assumed.
+8. **Telemetry details:**
+   - The tracer provider is always built, so `jobs.traceparent` is set even when export is off.
+   - Only the W3C trace-context propagator is used, OTLP goes over http/protobuf, and an empty endpoint means "off".
+   - The request span is parented on the incoming trace context, because ASP.NET Core otherwise starts its own.
+   - Errors are logged with the exception class name only, as now.
+
+## 5. Risks
+
+- **DuckDB.NET on linux-arm64 is untested upstream.** That Parquet support is built into the bundled library was read from DuckDB's build files, not run. The first check in phase a runs `SELECT extension_name, loaded FROM duckdb_extensions()` and a real `COPY … TO parquet` inside the image on this arm64 Mac; CI covers amd64.
+- **Converter fidelity.** There are many small Python behaviours, such as float text (`1E3` → `1000.0`, which decides DOUBLE vs BIGINT), casefolding, `repr` quoting and codec aliases. Besides porting every Python test, I'll compare outputs during development: the Python converter (from the old repository, not shipped) and the .NET converter run on the same generated inputs, and the Parquet schema and rows must match.
+- **API memory under 300 MB** with eight concurrent 16 MiB part buffers. It will be measured in phase c, with settings to change if it fails.
+- **The very new AWSSDK and OpenTelemetry releases.** Fallback versions are named in §3.
+- **Effort.** This is a full rewrite, larger than the original build.
+
+## 6. File layout
+
+```
+global.json  Directory.Build.props  Directory.Packages.props  .editorconfig  Makefile  CLAUDE.md  AGENTS.md
+src/ParquetService/          one project, one executable
+  Program.cs                 subcommand dispatch
+  Config.cs Telemetry.cs Problems.cs Db.cs Jobs.cs Storage.cs Messaging.cs Uuid7.cs
+  Api/Endpoints.cs Api/Auth.cs Api/Limits.cs Api/QueryString.cs
+  Worker.cs Housekeeper.cs Admin.cs Migrate.cs
+  Convert/Command.cs Options.cs Errors.cs Sql.cs Normalise.cs Types.cs Parquet.cs Codecs.cs PyCompat.cs
+  Convert/Readers/CsvReader.cs XlsxReader.cs JsonReader.cs
+migrations/0001_initial.{up,down}.sql  0002_content_type.{up,down}.sql
+tests/ParquetService.Tests/              unit tests (fidelity, formats-equal, JSON reader, runbook coverage)
+tests/ParquetService.IntegrationTests/   Compose tests (API, lifecycle, limits, idempotency, failures, telemetry)
+scripts/*.sh  scripts/*.cs (file-based apps)  scripts/install_tools.sh (adds the SDK)
+deploy/compose  deploy/helm/parquet-service  deploy/local      copied and adjusted (command, healthcheck, env)
+docs/plan.md architecture.md adr/ runbook.md add-a-format.md benchmarks.md demo.md
+```
+
+## 7. Proofs (unchanged list, new runners)
+
+| # | proof | runnable as |
+|---|---|---|
+| 1 | CSV = XLSX = JSON | unit test `FormatsEqualTests` |
+| 2 | the fidelity list | unit tests `FidelityTests`, one per item |
+| 3 | 500 MB CSV, base64 JSON, ≥150 MB XLSX; time and peak memory; API under 300 MB | `scripts/proof_large.sh` (generates the files with `scripts/gen_data.cs`) |
+| 4 | kill the worker mid-conversion | `scripts/proof_kill_worker.sh`, `make kind-proof PROOF=kill` |
+| 5 | RabbitMQ stopped, then wiped | `scripts/proof_rabbit_loss.sh` |
+| 6 | throttled upload over 90 s through the gateway | `make kind-proof PROOF=slow` |
+| 7 | limits checked before the body | integration `LimitsTests`: raw sockets with `Expect: 100-continue`, asserting that no `100 Continue` is sent; `make kind-proof PROOF=limits` |
+| 8 | Idempotency-Key | integration `IdempotencyTests` |
+| 9 | broken CSV line | integration `FailureTests` (attempt = 1, code, line) |
+| 10 | 1 → 4 → 1 workers, nothing interrupted | `make kind-proof PROOF=scale` |
+
+## 8. Phases
+
+Each phase ends with passing checks, a commit, and a push, so hosted CI checks every phase. The repository is created at the end of phase a.
+
+a. **Scaffold and converter.** SDK pin, strict build settings, locked restore, Makefile, CLAUDE.md, converter with all three readers, unit tests, and the output comparison against the Python converter. Checks: build with warnings as errors, `dotnet format --verify-no-changes`, unit tests, proofs 1 and 2, and the DuckDB extension and COPY check inside the arm64 image.
+b. **API, Postgres, storage, migrator, Dockerfile, Compose.** Checks: integration tests for upload, abort, status and result; migrations up, down and up again.
+c. **RabbitMQ, outbox, worker, housekeeper.** Checks: lifecycle tests and proofs 3, 4, 5 and 9.
+d. **Keys, limits, idempotency, admin.** Checks: proofs 7 and 8.
+e. **Logs, traces, metrics, dashboard and alerts.** Checks: one trace visible end to end, metrics queried from Prometheus, alert rules loaded.
+f. **kind, Helm, gateway, KEDA.** Checks: `helm lint` and `template`, and on kind proofs 4, 6 and 10 plus the limits and SIGTERM checks.
+g. **CI and documents.** CI runs build, format, unit, integration, image with Trivy, and kind. Documents are rewritten for .NET, ADRs updated, and benchmarks recorded. Checks: the first green hosted run of the whole workflow.
+
+Anything I can't run goes under "Not verified", as before.
+
+## Progress
+
+- **Phase a: done** (2026-12-19). Added the pinned SDK and tools, solution, strict build settings,
+  central versions and two lock files, Makefile, Dockerfile and xUnit v3 tests. The only subcommand
+  is `parquet-service convert`. The stored command uses that prefix. Kept service version `0.1.0`.
+  CSV, XLSX and JSON stream through a normalised CSV with source line numbers. DuckDB 2.0.1 checks
+  types across all rows, writes ZSTD Parquet with the three metadata keys and verifies the row count.
+  The XLSX shared-string table remains in memory as agreed in §4.6.
+  - **Decisions.** Keep Python's case folds, number text, CSV errors and line numbers. Reject
+    undefined code-page bytes even where .NET decodes them as controls. Ignore unused base64 pad
+    bits as Python does. Debug output retains stack frames and omits exception messages, which
+    can contain cell values. The extension test sets its local repository path inside the job folder
+    before applying the production SET sequence because DuckDB enumerates that directory.
+  - **§4.4 fixes.** Reject non-text codecs as `invalid_option` at validation. Map chartsheet-only,
+    missing-worksheet and broken workbooks to `xlsx_invalid`. Prohibit DTDs throughout the workbook,
+    including unused XML parts. Each decision has regression tests.
+  - **Review fixes.** Of 36 findings, 33 were fixed in full. XLSX-11 now selects the last duplicate
+    entry and XLSX-13 accepts alternative worksheet roots. Their remaining differences and
+    `where-frames-uninformative` are in §4.5. Peak RSS in MiB (.NET / Python) was 90.22 / 729.41
+    on `commas.csv` (64 MiB) and 59.80 / 248.78 on `xcells.csv` (32 MiB). The reports agreed on
+    zero rows and 16,777,217 fields respectively. Measured with `wait4().ru_maxrss` after
+    `/usr/bin/time -l` could not read `kern.clockrate`. There are 1,884 application lines of C# under
+    `src/`, excluding embedded resources and the SDK's 44 generated lines (1,864 bytes in `obj/`).
+    The codec generator emits data only, with zero generated lines of C#.
+  - **Streaming.** CSV continues counting and validating excess fields after discarding their values.
+    With `header=false`, the first data record stops retaining cells above 1,048,576 characters or
+    fields. Headers use the name checks in §4.6. XLSX sums unsigned ZIP64 sizes before opening parts,
+    then checks CRC-32 on consumed parts. A matching CRC permits overstated sizes even with a data
+    descriptor. Workbook properties and worksheet relationships get a full XML parse. The theme gets
+    a raw CRC check. The reader scans even unused XML prologs for DTDs.
+  - **Encodings.** Regenerate codec names, single-byte mappings and Unicode tables with
+    `.tools/compare/bin/python scripts/generate_tables.py` (Python 3.14.11, Unicode 16.0).
+    Invariant globalization and full casefold, uppercase and decimal digit tables remove host ICU
+    dependencies. Golden digests cover every Unicode scalar. All 256 byte values are tested for each
+    of 72 single-byte codecs, including the 29 restored in review. Another 101 samples exercise nine
+    multibyte codecs through Python's incremental text reader.
+  - **Multibyte tables (user decision, 2026-12-19).** Added `big5`, `big5hkscs`, `cp932`, `cp949`,
+    `cp950`, `euc_jp`, `euc_jis_2004`, `euc_jisx0213`, `euc_kr`, `gb2312`, `gbk`, `johab`, `shift_jis`,
+    `shift_jis_2004` and `shift_jisx0213` with Python's aliases. The 14 exclusions are in §4.5.
+    Run `.tools/compare/bin/python scripts/gen_codec_tables.py` with CPython 3.14.11 to regenerate
+    the 435,029 bytes of embedded tables and 499,240 bytes of compressed test data. Two runs
+    produced byte-identical files. The decoder retains a table position and a pending byte count
+    across windows, including Japanese three-byte units and eight-byte EUC-KR Hangul. All 15
+    tables together use 3,334,144 bytes of array data if loaded. The 30,720 fixed-seed samples
+    (2,048 per codec) check strict output or the first error offset both in one block and byte by
+    byte. A separate check concatenated every valid entry per codec (217,451 units in total)
+    and read each stream through `Codecs.Open`. All 15 outputs matched Python. Seven codecs
+    also have CSV and base64 JSON tests that read back Parquet rows and check line numbers
+    and messages for bad input.
+  - **Initial checks.** `make tools` verified download checksums on macOS arm64. Locked
+    `make restore` and `make check` passed, including format verification, zero build warnings,
+    proofs 1 and 2, both inline and shared strings, 300,001-row inference and a 300 MiB base64
+    envelope under a 96 MiB managed heap limit. All 211 tests passed on macOS arm64.
+  - **First review comparison.** `scripts/compare_python.sh` recreates the review cases, runs the read-only
+    reference at `4d52b4b` and compares exit codes, reports, stderr, schema, rows, compression
+    and KV metadata. Timings and version values are excluded. Of 671 cases, 621 matched and
+    50 had only planned differences. All cases for the 15 added codecs matched, including
+    all 71 canonical and alias spellings in the reference table. There were no unexplained
+    mismatches. The 50 differences comprise 14 unsupported text codecs, seven non-text codecs,
+    12 workbook cases under §4.4, seven ZIP limitations, four worksheet error-order cases
+    and six source-frame differences.
+  - **First review image.** `make build` produced `parquet-net10:local` for linux/arm64 (121,496,526 bytes).
+    Locked NuGet restore succeeded inside Docker with enhanced retries and no host package cache.
+    `scripts/compare_python.sh --container` verified uid/gid 10001, writable `/scratch`, port 8000,
+    CSV/XLSX schema, rows, ZSTD and KV metadata, DuckDB's loaded parquet and ICU extensions and
+    a real COPY with extension autoinstall and autoload disabled. All 211 tests passed against
+    the published app offline with a 256-task container limit. An earlier unrestricted run
+    was OOM-killed during review.
+
+  - **Second review** (2026-12-20). Resolved all 22 findings with regressions. Fixed ZIP64
+    accounting, XML streaming, workbook validation, CLI and decoder error order, DuckDB errors
+    and temporal casts. CSV now scans decoded blocks and drops over-budget data cells. Added
+    an openpyxl proof workbook and checks for the installer, NuGet feeds and Python cache ignores.
+    Locked restore, format and build passed with zero warnings. All 268 tests passed on macOS
+    arm64 and offline in the rebuilt linux/arm64 image (121,500,951 bytes). Python checked 120
+    XLSX fixtures including intentional failures. Of 764 comparison cases, 705 matched and 59
+    differed only under §4. There are 2,077 C# lines in `src/`, excluding SDK output.
+
+    Peak RSS in MiB from `os.wait4` on macOS arm64, with .NET published in Release.
+
+    | Input | .NET | Python |
+    |---|---:|---:|
+    | 256 MiB before an unused XML root | 101.0 | 69.7 |
+    | 256 MiB before the selected worksheet root | 101.1 | 70.1 |
+    | 256 MiB after the selected worksheet root | 101.2 | 70.0 |
+    | First data record, 16 / 64 / 128 MB, `header=false` | 65.8 / 65.7 / 65.5 | 97.8 / 251.5 / 458.6 |
+    | Header, 16 / 64 / 128 MB, `header=true` (§4.6) | 734.6 / 2,107.0 / 2,590.0 | 575.2 / 1,639.1 / 2,315.8 |
+
+    CSV timings in seconds show `read_s` / `total_s` from `dotnet publish -c Release` and
+    Python 3.14.11. The rejected record has no timings, so its figures are wall time.
+    The 50 MB baseline uses a warm rerun after the first .NET process spent 2.53 s in total.
+    The mixed files use the review generator with seed 1. The 500 MiB run inferred types over
+    4,477,726 rows. All final measurements were within the 1.5× read and 1.2× total targets.
+
+    | CSV | Release before | Python before | Release after | Python after |
+    |---|---:|---:|---:|---:|
+    | 50 MB long cells | 0.495 / 0.589 | 0.462 / 0.526 | 0.221 / 0.411 | 0.442 / 0.505 |
+    | 200 MB long cells | 1.513 / 1.745 | 1.749 / 2.084 | 0.955 / 1.225 | 1.825 / 2.023 |
+    | 200 MiB mixed, `types=text` | 1.884 / 2.448 | 3.040 / 3.608 | 1.363 / 1.943 | 3.152 / 3.735 |
+    | 500 MiB mixed, inferred | 4.348 / 24.019 | 7.412 / 27.162 | 3.277 / 23.245 | 7.606 / 27.066 |
+    | Oversized first record (200 fields), wall | 1.32 | 0.72 | 0.12 | 0.73 |
+
+  - **Final check.** Rejected XML references outside the root and removed the implicit XLSX column cap. Documented the other 15 findings on validation, CLI errors, memory and speed.
+    All 273 tests passed locally and in the image. Python comparison gave 708 matches, 59 planned differences and 0 mismatches. `src/` has 2,090 C# lines excluding SDK output.
+
+**Next** is phase b.
+
+## Not verified
+
+- **Known XLSX limitation.** Bytewise CRC checks and XML scanning made Release about 2× slower than Python on worksheets padded with hundreds of MiB of whitespace in review. Ordinary workbooks were 2–4× faster.
+- Linux amd64, cross-architecture builds and hosted CI were not run. The native image check used
+  arm64 Colima. Only macOS arm64 had a real tool installation. The Linux arm64 failure path
+  was tested with simulated `uname` and an already installed SDK stub.
+- The sandbox denied the clock-rate query needed for RSS output from `/usr/bin/time -l`.
+  Peak RSS comes from `os.wait4` on macOS and can undercount compressed memory. Timings are
+  single-machine measurements, not guarantees for other hosts.
+- Python did not finish a separate headerless probe with one nonempty cell and 1,048,576
+  empty cells in 180 seconds. The comparison uses the review's populated wide record, which
+  exceeds the character budget, and checks both empty and duplicate names with headers enabled.
+- The JSON nesting boundary was measured for the Python CLI on macOS arm64. Python's C stack
+  capacity can vary by platform. Very high DuckDB thread counts depend on host resource limits.
+- The generator checks all one- and two-byte inputs and enumerates the longer units. Testing
+  arbitrary concatenations and chunk boundaries is sample-based. Exhaustive parity for every
+  Unicode sequence and malformed workbook remains unverified.
