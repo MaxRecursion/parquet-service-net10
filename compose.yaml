@@ -13,6 +13,7 @@ x-service: &service
     - /scratch:uid=10001,gid=10001
   environment:
     <<: *storage
+    AMQP_URL: amqp://parquet:local-mq-only@rabbitmq/
     DATABASE_URL: postgresql://parquet:local-db-only@postgres/parquet
     S3_ENDPOINT: http://seaweedfs:8333
     MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-734003200}
@@ -68,6 +69,41 @@ services:
       timeout: 3s
       retries: 20
 
+  rabbitmq:
+    image: rabbitmq:4.4.2-management@sha256:55a4d0c7057da93a9888eaba861745a673c863b6fd161e2bb01f0de4802c1df5
+    hostname: rabbitmq
+    mem_limit: 768m
+    ports: ["127.0.0.1:${AMQP_PORT:-35673}:5672", "127.0.0.1:${MGMT_PORT:-35672}:15672"]
+    environment:
+      RABBITMQ_DEFAULT_USER: parquet
+      RABBITMQ_DEFAULT_PASS: local-mq-only
+    volumes:
+      - rabbitdata:/var/lib/rabbitmq
+      - ./deploy/compose/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  worker:
+    <<: *service
+    command: worker
+    stop_grace_period: 1200s
+    mem_limit: 4g
+    tmpfs: [/tmp]
+    volumes: [/scratch]
+    depends_on: &background
+      rabbitmq: {condition: service_healthy}
+      migrate: {condition: service_completed_successfully}
+      seaweedfs: {condition: service_healthy}
+
+  housekeeper:
+    <<: *service
+    command: housekeeper
+    depends_on: *background
+
 volumes:
+  rabbitdata:
   pgdata:
   objects:

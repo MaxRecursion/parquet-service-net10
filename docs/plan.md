@@ -96,11 +96,12 @@ nuget.org's vulnerability data (updated 2026-12-19) lists no advisory for any pi
    - `healthcheck` replaces Compose's `python -c urllib…` probe.
    - `admin objects PREFIX` replaces the Python one-liners the kind proofs ran inside the pod.
 3. **Code size.** I estimate about **5,000 lines of C#** in `src/`, against the brief's 2,500 aim (Python is at 2,723). Most of the growth is the hand-written CSV, JSON and XLSX readers and the Python compatibility pieces: the codec-name table, Python-style float text, `repr` quoting and casefolding. I will report the real number.
-4. **Four Python bugs fixed.** Each has a test and a recorded reason.
+4. **Five Python bugs fixed.** Each has a test and a recorded reason.
    - Non-text codecs (`encoding=base64`, `rot13`, `hex` …) pass validation today and then crash the converter; they become `invalid_option`.
    - XLSX files with a chartsheet only, no worksheet, or broken structure report `xlsx_invalid` instead of `internal_error`.
    - A DOCTYPE anywhere in XLSX XML is rejected; defusedxml allowed one without entities.
    - Date and timestamp casts use the same ISO shape and validity checks as inference and validation, so custom-format values such as `2024-31-01` with `%Y-%d-%m` no longer crash COPY.
+   - **C2.** Read the live queue depth because aio-pika's cached `message_count` can cause duplicate dispatches or prevent recovery of lost messages.
 5. **Differences Kestrel and the .NET libraries force, kept small and documented:**
    - **XLSX-11.** Reject prepended data, bzip2/lzma/zstd entries and wrong EOCD entry counts or disk numbers as `xlsx_invalid` because ZipArchive cannot read them and Excel never writes them.
    - **XLSX-13.** On the selected worksheet without a dimension, report the first error in stream order because openpyxl's full preliminary parse would double the work. For other worksheets, read through the dimension or to the end if absent.
@@ -126,6 +127,13 @@ nuget.org's vulnerability data (updated 2026-12-19) lists no advisory for any pi
    - After rejecting a request whose body hasn't been read, Kestrel waits up to 5 s for the rest of the body before closing; uvicorn closes at once. The client gets the response first either way.
    - Signal exits appear as 128+n (137 for SIGKILL) instead of Python's negative numbers; the runbook is updated.
    - RabbitMQ.Client's confirm tracking adds an `x-dotnet-pub-seq-no` header to each message. The app ignores it, and a message still means only "look at this job". The relay doesn't subscribe to RabbitMQ.Client's own tracing, so the stored trace context is kept.
+   - **Broker restart (FS-3, FS-7, C7).** RabbitMQ.Client waits for the delivery handler to return.
+     An active job finishes on its current attempt. The worker has no consumer until the job ends
+     and recovery completes. Python's aio-pika cancels the job, reconnects sooner and finishes it
+     on attempt 2 after lease expiry and backoff. A failed lease probe logs ERROR `TimeoutError`.
+     Failed connection attempts log ERROR and WARNING `Library diagnostic` under `RabbitMQ.Client`.
+     Library names, counts and timing differ, including one ERROR diagnostic for an obsolete ack.
+   - Published messages carry no priority property where Python's aiormq sends priority 0. Quorum queues treat both as normal priority, so delivery order is unchanged.
    - A URL with a trailing slash gives 404 instead of Starlette's 307 redirect. Job ids are matched with a strict regex, not `{id:guid}`, which accepts braces.
    - **HTTP parsing and routing.** Kestrel and uvicorn are different HTTP servers. Matching their
      parsers would mean replacing Kestrel. Kestrel keeps `%2F` encoded, removes dot segments and
@@ -144,9 +152,12 @@ nuget.org's vulnerability data (updated 2026-12-19) lists no advisory for any pi
 6. **Kept exactly, where .NET differs by default:**
    - UUIDv7 job ids are generated monotonically (`Guid.CreateVersion7` is random within a millisecond), so history order matches.
    - Timestamps are written with microseconds.
-   - JSON field names stay snake_case, and non-ASCII characters are not escaped.
+   - API JSON field names stay snake_case and non-ASCII characters are not escaped.
+     AMQP bodies use Python's `json.dumps` separators and ASCII escaping.
    - Problem titles are copied from Python ("Content Too Large", "Unprocessable Content").
-   - Startup fails fast if Postgres is unreachable.
+   - Startup fails fast if Postgres is unreachable. All processes check pooled connections with
+     `SELECT 1` on checkout, like Python's `pool_pre_ping`. After a restart they clear the stale
+     pool and reconnect before issuing application SQL. An in-flight transaction is never replayed.
    - **XLSX memory.** Both readers retain the shared-string table, a known gap in rule 4. .NET UTF-16 strings use about 2.2× Python's memory for Latin-1 text. Building a very large cell takes about 4 bytes per character in .NET versus 2 in Python. `XLSX_MAX_UNCOMPRESSED_BYTES` bounds the expanded workbook. The 1,048,576-character data row limit applies after cells are read.
    - With `header=true`, the first nonempty CSV record stays in memory for name validation, SQL and the Parquet schema. Like Python, this can retain a file-sized header and multiple copies of its names. The data row character limit does not apply to headers.
 7. **Shutdown and memory:**
@@ -197,7 +208,7 @@ docs/plan.md architecture.md adr/ runbook.md add-a-format.md benchmarks.md demo.
 | 6 | throttled upload over 90 s through the gateway | `make kind-proof PROOF=slow` |
 | 7 | limits checked before the body | integration `LimitsTests`: raw sockets with `Expect: 100-continue`, asserting that no `100 Continue` is sent; `make kind-proof PROOF=limits` |
 | 8 | Idempotency-Key | integration `IdempotencyTests` |
-| 9 | broken CSV line | integration `FailureTests` (attempt = 1, code, line) |
+| 9 | broken CSV line | `scripts/proof_broken_line.sh` runs `FailureTests.BrokenLine` (attempt = 1, code, line) |
 | 10 | 1 → 4 → 1 workers, nothing interrupted | `make kind-proof PROOF=scale` |
 
 ## 8. Phases
@@ -335,8 +346,8 @@ Anything I can't run goes under "Not verified", as before.
     spans separate transactions for each revision in `schema_migrations`. Use `migrate down 0`
     for an empty application schema. One Npgsql data source uses a pool of up to 15 connections
     and a 30 s timeout. Disable GSS encryption negotiation because the password-based deployment
-    lacks libgssapi and probing it wrote native diagnostics outside the JSON logger. Npgsql
-    has no checkout pre-ping. The first use of a broken connection can return 503.
+    lacks libgssapi and probing it wrote native diagnostics outside the JSON logger. Phase c
+    added the shared checkout check in §4.6, including for the first request after a restart.
   - **HTTP and storage.** Keep the API's 30 s shutdown timeout and the minimum body data
     rate in §4.5. The slim host needs the inline regex policy registered explicitly. Generate
     OpenAPI from the routes and describe the unbound upload body separately. Emit the Python
@@ -377,13 +388,88 @@ Anything I can't run goes under "Not verified", as before.
     descriptions and 41 example fields differed in OpenAPI. `src/` has 3,203 C# lines
     excluding SDK output.
 
-**Next** is phase c.
+- **Phase c: done** (2026-12-20). Added `worker` and `housekeeper`, RabbitMQ.Client
+  7.3.1 and the pinned RabbitMQ 4.4.2 management image. Compose binds AMQP and
+  management to loopback 35673 and 35672. The isolated integration stack uses
+  45673 and 45672. There are 3,863 C# lines under `src/` excluding SDK output.
+  - **Delivery.** Both roles declare the quorum queues, delivery limit 5, dead-letter
+    route and durable seven-day completion queue. Retry initial connections every
+    5 s and use automatic connection and topology recovery after that. Replace
+    closed channels separately. Independent passive channels check ready counts
+    within 5 s. Only the main queue's count gates resend. The relay locks up
+    to 100 due rows with `FOR UPDATE OF outbox SKIP LOCKED`. It awaits mandatory
+    confirms with a 10 s timeout, defers a failed row 5 s and stops the batch.
+    RabbitMQ.Client 7.3.1 reports a return as `PublishReturnException`. The relay
+    stores only the class name. Confirm tracking can add the header in §4.5.
+  - **State.** Postgres guards claims by state and due time and fences renewal and
+    finish by attempt. Each claim records the exact `parquet-service convert` argv
+    and started event. Each finish saves the outcome, events and dispatch together.
+    Retry delays are 30 and 60 s. Malformed notifications are rejected without
+    requeue. Valid notifications are acknowledged even after unexpected errors.
+    The independent 1 s relay, 15 s lease recovery and 600 s maintenance loops
+    buffer locked rows before issuing further SQL on the same connection. Recovery
+    resends even after history was purged. Maintenance uses the application clock
+    for retention, orphan objects, unfinished multipart uploads and sent history.
+  - **Worker.** One delivery at a time, with a 90 s lease renewed every 30 s.
+    Download to private disk scratch and stream results through the existing
+    multipart uploader to an attempt-specific key. Start each child in its own
+    directory and discard stderr. Only the 900 s child and 1500 s job deadlines
+    cause `conversion_timeout`. SDK timeouts and launch failures are retryable
+    storage faults. SIGTERM stops intake and drains independently of the job
+    budget. The host allows 1190 s within Compose's 1200 s grace.
+  - **Checks.** Locked `make restore` and `make check` passed on macOS arm64 with
+    clean formatting, zero warnings and 290 unit tests. The cold linux/arm64
+    Docker build passed with `--no-cache` from a fresh copy of tracked and new
+    source files, excluding ignored files. Compose config and shell syntax passed.
+    `make integration` passed all 43 API and lifecycle tests before starting
+    consumers, then all four worker and broker tests. This includes all five
+    Python cases plus real dead-letter and mandatory-return checks. Proof 9 failed
+    the malformed CSV on attempt 1 with `csv_field_count` at line 3 and no cell
+    value in the error.
+  - **Compose proofs.** Proof 4 killed the worker during a 96 MiB conversion.
+    After lease expiry and backoff, attempt 2 succeeded with 98,303 rows, the
+    expected six events and just `attempt-2.parquet` in S3. Proof 5 stopped and
+    wiped RabbitMQ. Both jobs succeeded on attempt 1 and the lost dispatch was
+    sent again. A separate Compose check started both roles before RabbitMQ,
+    paused a live converter and sent the worker SIGTERM. Its lease renewed while
+    draining. It finished 140,000 rows on attempt 1, exited 0 and left the next
+    job QUEUED at attempt 0.
+  - **Reduced proof 3.** To conserve disk, used a 30 MiB CSV, its base64 JSON
+    envelope and a 16,000-row XLSX. All succeeded on attempt 1. The maximum API
+    peak was 74,670,080 bytes. See [benchmarks](benchmarks.md) for timings and
+    cumulative cgroup peaks. The .NET 10 file-based generator and its data run
+    in a disposable directory under `.tools/tmp`.
+  - **Deferred tests.** No phase c integration cases remain. Phase d covers
+    limits, idempotency and admin replay/requeue. Trace assertions, metrics and
+    the telemetry proof stay in phase e. Only stored trace headers are forwarded
+    for now. The kind checks and runbook coverage stay in phases f and g.
+
+  - **Review fixes.** Fixed FS-1–FS-5, FS-7, C1, C3, C5–C7 and TPC-1–TPC-4 for the Compose stack.
+    For FS-6/C4, each publish gets a UUID4 hex `message_id` and omits priority as agreed in §4.5.
+    Sections 4.4–4.6 explain C2, recovery, logging and AMQP priority. TPC-5 stays in phase e.
+    Locked restore and `make check` (292 unit tests and proof script checks) passed.
+    The resend test waits for earlier jobs and dispatches to finish before stopping the worker.
+    Two consecutive `make integration` runs passed all 53 tests with the exact one-message
+    purge assertion. s5a matched Python's 10 rejections. s7b–s7d recovered one consumer
+    and finished on attempt 1. s8a–s8d finished
+    on attempts 1, 1, 1 and 3, with one dispatch per attempt and no orphan results.
+    Proofs 4, 5 and 9 passed. Proof 4 used the full 500 MiB default and RAM-backed
+    SeaweedFS storage. Reduced proof 3 passed with a peak of 72,269,824 API bytes.
+    `src/` has 3,978 C# lines excluding SDK output.
+
+**Next** is phase d.
 
 ## Not verified
 
-- Phase b ran locally. Hosted Actions and linux/amd64 remain unverified. The integration
-  cap tests the streaming boundary cheaply. The 500 MiB proof and peak API memory measurement
-  await phase c. Recovery after a Postgres restart and slow S3 timeout behaviour were not tested.
+- Full-size proof 3 was deliberately skipped for disk space. The reduced run does
+  not establish the API memory bound for 500 MiB CSV, its base64 JSON or ≥150 MiB
+  XLSX. The 900 s and 1500 s deadlines and the full 1190 s shutdown window were
+  not exercised to expiry. Live S3 timeouts and aged multipart and orphan cleanup
+  were not tested in this pass. The UUID tests cover key parsing without aging objects.
+- **TPC-5 (phase e).** Reduced proof 3 ran without telemetry export. Repeat with OTLP
+  enabled before comparing API peaks with Python. The AMQP checks used plain loopback
+  connections, with no broker TLS test.
+- Phases b and c ran locally. Hosted Actions and linux/amd64 remain unverified.
   The review checked connection option mapping and connected with `sslmode=disable`. It did
   not exercise a TLS-enabled database or certificate validation.
 

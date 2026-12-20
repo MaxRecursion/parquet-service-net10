@@ -12,16 +12,17 @@ internal interface IAuthenticator
     Task<Principal> AuthenticateAsync(HttpContext context);
 }
 
-internal sealed class ApiKeys(NpgsqlDataSource db) : IAuthenticator
+internal sealed class ApiKeys(Db db) : IAuthenticator
 {
     public async Task<Principal> AuthenticateAsync(HttpContext context)
     {
         var key = context.Request.Headers["X-API-Key"].FirstOrDefault();
         if (string.IsNullOrEmpty(key)) throw new ConversionError("unauthenticated");
-        await using var cmd = db.CreateCommand("""
+        await using var conn = await db.OpenConnectionAsync();
+        await using var cmd = new NpgsqlCommand("""
             SELECT clients.* FROM clients JOIN api_keys ON clients.id = api_keys.client_id
             WHERE api_keys.key_hash = @hash AND api_keys.revoked_at IS NULL
-            """);
+            """, conn);
         cmd.Parameters.AddWithValue("hash", SHA256.HashData(Encoding.UTF8.GetBytes(key)));
         await using var row = await cmd.ExecuteReaderAsync();
         if (!await row.ReadAsync()) throw new ConversionError("unauthenticated");

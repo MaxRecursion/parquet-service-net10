@@ -12,6 +12,7 @@
     <PackageReference Include="DuckDB.NET.Data.Full" />
     <InternalsVisibleTo Include="ParquetService.Tests" />
     <PackageReference Include="Npgsql" />
+    <PackageReference Include="RabbitMQ.Client" />
     <PackageReference Include="AWSSDK.S3" />
     <PackageReference Include="Microsoft.AspNetCore.OpenApi" />
     <PackageReference Include="Swashbuckle.AspNetCore.SwaggerUI" />

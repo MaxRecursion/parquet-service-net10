@@ -3,12 +3,46 @@ using Npgsql;
 
 namespace ParquetService;
 
-internal static class Db
+internal sealed class Db : IAsyncDisposable
 {
     internal static string Required(string name) =>
         Environment.GetEnvironmentVariable(name) ?? throw new InvalidOperationException(name);
 
-    internal static NpgsqlDataSource Open() => NpgsqlDataSource.Create(ConnectionString(Required("DATABASE_URL")));
+    private readonly NpgsqlDataSource pool = NpgsqlDataSource.Create(ConnectionString(Required("DATABASE_URL")));
+
+    internal static Db Open() => new();
+    public ValueTask DisposeAsync() => pool.DisposeAsync();
+
+    // Like pool_pre_ping, retry only the checkout. Replaying application SQL could duplicate a commit.
+    internal async Task<NpgsqlConnection> OpenConnectionAsync(CancellationToken token = default)
+    {
+        var conn = await pool.OpenConnectionAsync(token);
+        try
+        {
+            await using var ping = new NpgsqlCommand("SELECT 1", conn);
+            await ping.ExecuteNonQueryAsync(token);
+            return conn;
+        }
+        catch (NpgsqlException error) when (!token.IsCancellationRequested &&
+            (conn.State == System.Data.ConnectionState.Broken || error.IsTransient))
+        {
+            pool.Clear();
+            await conn.DisposeAsync();
+            return await pool.OpenConnectionAsync(token);
+        }
+        catch
+        {
+            await conn.DisposeAsync();
+            throw;
+        }
+    }
+
+    internal async Task CheckSchemaAsync()
+    {
+        await using var conn = await OpenConnectionAsync();
+        await using var check = new NpgsqlCommand("SELECT content_type FROM jobs LIMIT 0", conn);
+        await check.ExecuteNonQueryAsync();
+    }
 
     internal static string ConnectionString(string url)
     {

@@ -8,6 +8,7 @@ using Npgsql;
 
 namespace ParquetService.IntegrationTests;
 
+[Collection("Before consumers")]
 public sealed class ApiTests(Services stack) : IClassFixture<Services>, IAsyncLifetime
 {
     private const string Base = "/v1/conversions";

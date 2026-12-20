@@ -3,7 +3,6 @@ using System.Text;
 using Amazon.S3;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
-using Npgsql;
 using ParquetService.Convert;
 
 namespace ParquetService.Api;
@@ -19,8 +18,7 @@ internal static class Endpoints
     internal static async Task RunAsync()
     {
         await using var db = Db.Open();
-        await using (var check = db.CreateCommand("SELECT content_type FROM jobs LIMIT 0"))
-            await check.ExecuteNonQueryAsync();
+        await db.CheckSchemaAsync();
         using var s3 = Storage.Open(Db.Required("S3_ENDPOINT"));
         string bucket = Environment.GetEnvironmentVariable("S3_BUCKET") ?? "conversions";
         long maxBytes = long.Parse(Environment.GetEnvironmentVariable("MAX_UPLOAD_BYTES") ?? "734003200", CultureInfo.InvariantCulture);
@@ -51,7 +49,7 @@ internal static class Endpoints
     internal static Guid JobId(HttpContext ctx) => Guid.ParseExact(
         ((string)ctx.Request.RouteValues["job_id"]!).Replace("-", "", StringComparison.Ordinal), "N");
 
-    internal static void MapRoutes(WebApplication app, IAuthenticator auth, NpgsqlDataSource db,
+    internal static void MapRoutes(WebApplication app, IAuthenticator auth, Db db,
         AmazonS3Client s3, string bucket, long maxBytes)
     {
         // A single HttpContext would select the RequestDelegate overload, invisible to API Explorer.
@@ -114,7 +112,7 @@ internal static class Endpoints
         return input;
     }
 
-    private static async Task DownloadAsync(HttpContext ctx, NpgsqlDataSource db, AmazonS3Client s3, string bucket,
+    private static async Task DownloadAsync(HttpContext ctx, Db db, AmazonS3Client s3, string bucket,
         string reader, Job job)
     {
         if (job.State != "SUCCEEDED") throw new ConversionError("result_unavailable");

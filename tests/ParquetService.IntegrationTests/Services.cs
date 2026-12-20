@@ -1,5 +1,8 @@
+using System.Diagnostics;
+using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using Amazon.S3;
 using Npgsql;
 
@@ -8,8 +11,29 @@ namespace ParquetService.IntegrationTests;
 public sealed class Services : IAsyncLifetime
 {
     internal const string Bucket = "conversions";
-    internal NpgsqlDataSource DbSource { get; }
+    internal Db DbSource { get; }
     internal AmazonS3Client S3 { get; }
+
+    internal static string Project => Db.Required("COMPOSE_PROJECT_NAME");
+
+    internal static async Task<string> RunAsync(params string[] args)
+    {
+        Assert.StartsWith("parquet-net10-test-", Project, StringComparison.Ordinal);
+        var start = new ProcessStartInfo(args[0])
+        {
+            RedirectStandardOutput = true,
+            WorkingDirectory = Db.Required("PROOF_ROOT")
+        };
+        foreach (var arg in args.Skip(1)) start.ArgumentList.Add(arg);
+        using var process = Process.Start(start)!;
+        string result = await process.StandardOutput.ReadToEndAsync(TestContext.Current.CancellationToken);
+        await process.WaitForExitAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(0, process.ExitCode);
+        return result.Trim();
+    }
+
+    internal static Task<string> ComposeAsync(params string[] args) =>
+        RunAsync([.. Db.Required("COMPOSE").Split(' '), "-p", Project, .. args]);
 
     public Services()
     {
@@ -38,9 +62,45 @@ public sealed class Services : IAsyncLifetime
 
     internal async Task<object?> SqlAsync(string sql, params object[] parameters)
     {
-        await using var cmd = DbSource.CreateCommand(sql);
+        await using var conn = await DbSource.OpenConnectionAsync(TestContext.Current.CancellationToken);
+        await using var cmd = new NpgsqlCommand(sql, conn);
         foreach (object value in parameters) cmd.Parameters.Add(new NpgsqlParameter { Value = value });
         return await cmd.ExecuteScalarAsync(TestContext.Current.CancellationToken);
+    }
+
+    internal async Task<HttpClient> ClientAsync()
+    {
+        var http = new HttpClient(new HttpClientHandler { UseProxy = false })
+        {
+            BaseAddress = new Uri("http://127.0.0.1:48000/v1/conversions/"),
+            Timeout = TimeSpan.FromSeconds(300)
+        };
+        await NewClientAsync(http);
+        return http;
+    }
+
+    internal static async Task<JsonElement> SubmitAsync(HttpClient api, string csv = "id\n1\n")
+    {
+        using var body = new StringContent(csv, Encoding.UTF8, "text/csv");
+        using var response = await api.PostAsync("/v1/conversions", body, TestContext.Current.CancellationToken);
+        Assert.Equal(System.Net.HttpStatusCode.Accepted, response.StatusCode);
+        var job = await response.Content.ReadFromJsonAsync<JsonElement>(TestContext.Current.CancellationToken);
+        Assert.Equal(job.GetProperty("links").GetProperty("self").GetString(), response.Headers.Location!.ToString());
+        return job;
+    }
+
+    internal static async Task<JsonElement> WaitAsync(HttpClient api, Guid id, int seconds = 60, bool running = false)
+    {
+        var token = TestContext.Current.CancellationToken;
+        var start = System.Diagnostics.Stopwatch.StartNew();
+        while (true)
+        {
+            var job = await api.GetFromJsonAsync<JsonElement>(id.ToString(), token);
+            var state = job.GetProperty("state").GetString();
+            if (running ? state == "RUNNING" : state is "SUCCEEDED" or "FAILED") return job;
+            Assert.True(start.Elapsed.TotalSeconds < seconds, $"Job {id} in {state}");
+            await Task.Delay(500, token);
+        }
     }
 
     internal async Task<string> NewClientAsync(HttpClient http)

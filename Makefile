@@ -23,6 +23,7 @@ lint:
 test:
 	$(DOTNET) test --project tests/ParquetService.Tests --no-restore
 check: lint test
+	bash tests/proof_scripts.sh
 # Colima also ships with the classic Docker client, which lacks automatic platform args.
 build:
 	@if docker buildx version >/dev/null 2>&1; then \
@@ -38,6 +39,10 @@ COMPOSE = $(shell if docker compose version >/dev/null 2>&1; then echo docker co
 integration: build
 	COMPOSE="$(COMPOSE)" bash scripts/integration.sh
 up: build
-	$(COMPOSE) -p parquet-net10 up -d --no-build --wait api
+	$(COMPOSE) -p parquet-net10 up -d --no-build --wait api worker housekeeper
 down:
 	$(COMPOSE) -p parquet-net10 down
+
+.PHONY: proof
+proof: build
+	COMPOSE="$(COMPOSE)" bash scripts/integration.sh "$(PROOF)"
