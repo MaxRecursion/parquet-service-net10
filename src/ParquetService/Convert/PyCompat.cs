@@ -55,6 +55,21 @@ internal static class PyCompat
         return BigInteger.Parse(value, NumberStyles.AllowLeadingSign, InvariantCulture);
     }
 
+    // UUID(hex=...) counts code points before parsing the digits as int(hex, 16).
+    private static readonly Regex UuidHex = Full(@"\+?(?:0[xX]_?)?[0-9a-fA-F](?:_?[0-9a-fA-F])*");
+
+    internal static Guid Uuid(string text)
+    {
+        string hex = text.Replace("urn:", "", StringComparison.Ordinal)
+            .Replace("uuid:", "", StringComparison.Ordinal).Trim('{', '}').Replace("-", "", StringComparison.Ordinal);
+        if (Length(hex) != 32) throw new FormatException();
+        hex = Digits(hex.Trim());
+        if (!UuidHex.IsMatch(hex)) throw new FormatException();
+        if (hex.StartsWith('+')) hex = hex[1..];
+        if (hex.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) hex = hex[2..];
+        return Guid.ParseExact(hex.Replace("_", "", StringComparison.Ordinal).PadLeft(32, '0'), "N");
+    }
+
     internal static string Repr(string text)
     {
         char quote = text.Contains('\'') && !text.Contains('"') ? '"' : '\'';

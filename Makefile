@@ -21,7 +21,7 @@ lint:
 	$(DOTNET) format --verify-no-changes --no-restore
 	$(DOTNET) build --no-restore -warnaserror
 test:
-	$(DOTNET) test --no-restore
+	$(DOTNET) test --project tests/ParquetService.Tests --no-restore
 check: lint test
 # Colima also ships with the classic Docker client, which lacks automatic platform args.
 build:
@@ -31,3 +31,13 @@ build:
 		arch=$$(docker version --format '{{.Server.Arch}}') && \
 		docker build --build-arg BUILDPLATFORM=linux/$$arch --build-arg TARGETARCH=$$arch -t parquet-net10:local .; \
 	fi
+
+COMPOSE = $(shell if docker compose version >/dev/null 2>&1; then echo docker compose; else echo docker-compose; fi)
+
+.PHONY: integration up down
+integration: build
+	COMPOSE="$(COMPOSE)" bash scripts/integration.sh
+up: build
+	$(COMPOSE) -p parquet-net10 up -d --no-build --wait api
+down:
+	$(COMPOSE) -p parquet-net10 down

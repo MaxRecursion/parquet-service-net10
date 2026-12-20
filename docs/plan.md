@@ -127,7 +127,18 @@ nuget.org's vulnerability data (updated 2026-12-19) lists no advisory for any pi
    - Signal exits appear as 128+n (137 for SIGKILL) instead of Python's negative numbers; the runbook is updated.
    - RabbitMQ.Client's confirm tracking adds an `x-dotnet-pub-seq-no` header to each message. The app ignores it, and a message still means only "look at this job". The relay doesn't subscribe to RabbitMQ.Client's own tracing, so the stored trace context is kept.
    - A URL with a trailing slash gives 404 instead of Starlette's 307 redirect. Job ids are matched with a strict regex, not `{id:guid}`, which accepts braces.
-   - `DATABASE_URL` becomes a plain `postgresql://` URL.
+   - **HTTP parsing and routing.** Kestrel and uvicorn are different HTTP servers. Matching their
+     parsers would mean replacing Kestrel. Kestrel keeps `%2F` encoded, removes dot segments and
+     rejects a final `%0A` at routing. Methods match case-insensitively. Unknown method tokens and
+     some control bytes in header values reach the app. With chunked Transfer-Encoding and
+     Content-Length, Kestrel uses chunking and closes the connection per RFC 9112. Parser 400s have
+     empty bodies instead of uvicorn's plain text. A malformed chunk gives the `disconnected` problem.
+     Both accept 65,535-byte targets and reject 65,536 bytes (.NET 414, Python 400). Headers are
+     capped at 1,000 and 1 MiB total. Swagger UI and ReDoc use different HTML with different lengths.
+     Swashbuckle also serves assets under `/docs/`, including `/docs/oauth2-redirect.html`.
+   - `DATABASE_URL` uses `postgresql://` and accepts libpq query options mapped to Npgsql,
+     including `sslmode`, `sslrootcert`, `application_name` and `connect_timeout`. Unsupported
+     options fail startup without printing credentials.
    - Kestrel's 30 MB default body limit is switched off, and the app enforces `MAX_UPLOAD_BYTES` itself.
    - Header bytes are decoded as Latin-1 as in Starlette, and the query string is parsed by a small parser that keeps duplicates, because `Request.Query` merges them.
 6. **Kept exactly, where .NET differs by default:**
@@ -308,9 +319,73 @@ Anything I can't run goes under "Not verified", as before.
   - **Final check.** Rejected XML references outside the root and removed the implicit XLSX column cap. Documented the other 15 findings on validation, CLI errors, memory and speed.
     All 273 tests passed locally and in the image. Python comparison gave 708 matches, 59 planned differences and 0 mismatches. `src/` has 2,090 C# lines excluding SDK output.
 
-**Next** is phase b.
+- **Phase b: done** (2026-12-20). Added `api`, `migrate` and `healthcheck`, the read-only
+  image, Compose and push/PR jobs for checks and integration. The API listens on 8000.
+  `make up` publishes the API, Postgres and SeaweedFS on loopback ports 38000, 35432 and
+  38333. API keys are looked up by SHA-256, with two active slots per client. Read grants
+  cover status, history and result downloads. There are 2,988 C# lines in `src/` excluding
+  SDK output.
+  - **Receipt.** Authenticate and validate media, options and declared size before starting
+    multipart upload. Only then read `BodyReader`. One reusable 16 MiB buffer feeds S3 and
+    the running digest. Abort with an independent cancellation token on failure. After S3
+    completes, lock 714128 protects the short transaction for the job, unsent dispatch and
+    received event. Leave the input on a database error because the commit may have succeeded.
+    Audit a download only after writing the full result. No consumers run in this phase.
+  - **Decisions.** Both Alembic revisions ship as SQL files. Migration session lock 714129
+    spans separate transactions for each revision in `schema_migrations`. Use `migrate down 0`
+    for an empty application schema. One Npgsql data source uses a pool of up to 15 connections
+    and a 30 s timeout. Disable GSS encryption negotiation because the password-based deployment
+    lacks libgssapi and probing it wrote native diagnostics outside the JSON logger. Npgsql
+    has no checkout pre-ping. The first use of a broken connection can return 503.
+  - **HTTP and storage.** Keep the API's 30 s shutdown timeout and the minimum body data
+    rate in §4.5. The slim host needs the inline regex policy registered explicitly. Generate
+    OpenAPI from the routes and describe the unbound upload body separately. Emit the Python
+    document's 3.1.0 version in place of the library's 3.1.1. Use signed, fixed-length S3
+    parts with checksums only when required. AWSSDK 4.1.100.2 worked without a downgrade.
+    The client allows four retries and 5 s to connect. Its 30 s timeout applies to the HTTP
+    request, unlike botocore's per-read timeout.
+  - **Checks.** On macOS arm64, `make tools`, locked `make restore` and `make check` passed.
+    Format verification and the build were clean, with zero warnings. All 285 unit tests passed,
+    including phase a's 273. The SQL matches both Alembic revisions. Compose config passed.
+    The workflow YAML parsed and all seven run steps and the integration script passed `bash -n`.
+  - **Integration.** `make integration` passed all 28 cases in a random Compose project on
+    45432, 48333 and 48000 with a 17 MiB cap. This covered real multipart upload and abort,
+    receipt rollback, visibility, cursors, real Parquet download and audit, problems, correlation,
+    probes, docs and OpenAPI. Raw sockets with `Expect: 100-continue` got 401, 413, 415 or 400
+    as the first response. The throwaway database passed schema checks after up, repeat up,
+    down to 0001, down to zero and up again. The EXIT trap removed test volumes on failure
+    during development and on success.
+  - **Smoke.** `make up` passed on arm64 Colima. With a directly seeded key, curl returned
+    202 for a small CSV and status showed QUEUED at attempt 0. SQL showed one matching unsent
+    dispatch. Health, docs, OpenAPI, JSON log fields and omission of the test key and cell
+    passed. Checked uid 10001, read-only /app, writable /tmp and /scratch and exit 1 on
+    unreachable Postgres. `make down` passed. The retained image is `parquet-net10:local`.
+  - **Deferred tests.** Phase c adds `test_lifecycle.py`, `test_failures.py` and proofs 3–5
+    and 9. Phase d adds the remaining `test_limits.py` cases, `test_idempotency.py`,
+    and `test_admin.py`. The Idempotency-Key parameter is already in the OpenAPI contract.
+    Phase e adds the trace assertions in `test_multipart_and_receipt` and the telemetry proof. Until then trace
+    columns are NULL and the only dispatch header is x-correlation-id. Phase f covers
+    kind. Phase g adds the example and description assertions from `test_documented_errors`
+    and `test_integration_guide` and the runbook checks.
+  - **Review fixes.** Of 18 findings, 13 were fixed in full. F5 and F6 were fixed for docs
+    routes, OpenAPI and target length. Their remaining differences and three routing findings
+    are in §4.5. HEAD follows Python (200 for the four documentation routes, 405 for health
+    and conversion routes). Locked restore, format, build, 288 unit tests and 40 integration
+    tests passed. Direct script invocation also passed. Both migrated schema dumps matched
+    after excluding migration bookkeeping and random dump guards. Of 428 HTTP cases, 381
+    matched and 47 differed under §§3, 4.4–4.5 and phase g (§8). Only five operation
+    descriptions and 41 example fields differed in OpenAPI. `src/` has 3,203 C# lines
+    excluding SDK output.
+
+**Next** is phase c.
 
 ## Not verified
+
+- Phase b ran locally. Hosted Actions and linux/amd64 remain unverified. The integration
+  cap tests the streaming boundary cheaply. The 500 MiB proof and peak API memory measurement
+  await phase c. Recovery after a Postgres restart and slow S3 timeout behaviour were not tested.
+  The review checked connection option mapping and connected with `sslmode=disable`. It did
+  not exercise a TLS-enabled database or certificate validation.
 
 - **Known XLSX limitation.** Bytewise CRC checks and XML scanning made Release about 2× slower than Python on worksheets padded with hundreds of MiB of whitespace in review. Ordinary workbooks were 2–4× faster.
 - Linux amd64, cross-architecture builds and hosted CI were not run. The native image check used

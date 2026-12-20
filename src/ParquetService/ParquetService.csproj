@@ -11,5 +11,11 @@
     <EmbeddedResource Include="Convert/CodecTables/*.zlib" />
     <PackageReference Include="DuckDB.NET.Data.Full" />
     <InternalsVisibleTo Include="ParquetService.Tests" />
+    <PackageReference Include="Npgsql" />
+    <PackageReference Include="AWSSDK.S3" />
+    <PackageReference Include="Microsoft.AspNetCore.OpenApi" />
+    <PackageReference Include="Swashbuckle.AspNetCore.SwaggerUI" />
+    <InternalsVisibleTo Include="ParquetService.IntegrationTests" />
+    <Content Include="../../migrations/*.sql" Link="migrations/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

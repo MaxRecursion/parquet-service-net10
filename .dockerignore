@@ -6,3 +6,4 @@
 !src/
 src/**/bin/
 src/**/obj/
+!migrations/
