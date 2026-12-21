@@ -208,9 +208,7 @@ internal sealed class Worker(Db db, IAmazonS3 s3, string bucket) : BackgroundSer
 
     private async Task<Outcome> ConvertAsync(Job job, string folder, CancellationToken token)
     {
-        using (var input = await s3.GetObjectAsync(bucket, job.InputKey, token))
-        await using (var file = File.Create(Path.Join(folder, "input")))
-            await input.ResponseStream.CopyToAsync(file, 1 << 20, token);
+        await Storage.DownloadAsync(s3, bucket, job.InputKey, folder, token);
         int code = await RunChildAsync(job.CommandLine!, folder, token);
         string path = Path.Join(folder, "report.json");
         if (code is not (0 or 2) || !File.Exists(path))

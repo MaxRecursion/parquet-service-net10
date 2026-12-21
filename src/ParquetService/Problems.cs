@@ -12,6 +12,11 @@ internal static class Problems
     private const string Retry = "Try again in a few seconds.";
     internal static readonly Dictionary<string, (int Status, string Title, string Detail, string Hint)> Catalogue = new()
     {
+        ["idempotency_key_reused"] = (422, "Unprocessable Content", "The key identifies a different request.", "Choose a new idempotency key."),
+        ["too_many_unfinished_jobs"] = (429, "Too Many Requests", "The client has too many unfinished jobs.", Retry),
+        ["service_busy"] = (503, "Service Unavailable", "The service has too many unfinished jobs.", Retry),
+        ["uploads_busy"] = (503, "Service Unavailable", "All upload slots are in use.", Retry),
+        ["rate_limited"] = (429, "Too Many Requests", "The request rate exceeds the client limit.", "Wait for Retry-After seconds."),
         ["invalid_option"] = (400, "Bad Request", "A conversion option is invalid.", "Check the query parameters."),
         ["invalid_page"] = (400, "Bad Request", "The page parameters are invalid.", "Use a UUID cursor and a limit from 1 to 100."),
         ["unauthenticated"] = (401, "Unauthorized", "An active API key is required.", "Send X-API-Key."),
@@ -50,15 +55,20 @@ internal static class Problems
                 or OperationCanceledException => "storage_unavailable",
             _ => "internal_error"
         };
-        var (status, title, detail, hint) = Catalogue[code];
-        if (error is ConversionError { Message.Length: > 0 } conversion)
-            (detail, hint) = (conversion.Message, conversion.Hint);
+        var (status, title, _, _) = Catalogue[code];
         ctx.Response.Clear();
-        if (status == 413 && ctx.Features.Get<IHttpResponseFeature>() is { } response) response.ReasonPhrase = title;
+        if (status is 413 or 422 && ctx.Features.Get<IHttpResponseFeature>() is { } response) response.ReasonPhrase = title;
         if (HttpMethods.IsPost(ctx.Request.Method)) ctx.Response.Headers.Connection = "close";
         if (status is 429 or 503)
             ctx.Response.Headers.RetryAfter = ((error as ConversionError)?.Retry ?? 5).ToString(CultureInfo.InvariantCulture);
-        return JsonAsync(ctx, new
+        return JsonAsync(ctx, Document(code, Log.For(ctx).CorrelationId, error as ConversionError), status, "application/problem+json");
+    }
+
+    internal static object Document(string code, string correlationId, ConversionError? error = null)
+    {
+        var (status, title, detail, hint) = Catalogue[code];
+        if (error is { Message.Length: > 0 }) (detail, hint) = (error.Message, error.Hint);
+        return new
         {
             type = $"https://parquet.example/problems/{code}",
             title,
@@ -66,7 +76,7 @@ internal static class Problems
             code,
             detail,
             hint,
-            correlation_id = Log.For(ctx).CorrelationId
-        }, status, "application/problem+json");
+            correlation_id = correlationId
+        };
     }
 }

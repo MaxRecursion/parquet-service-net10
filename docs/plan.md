@@ -125,7 +125,10 @@ nuget.org's vulnerability data (updated 2026-12-19) lists no advisory for any pi
      - `undefined` deliberately fails to decode text.
    - Kestrel keeps its 240 B/s minimum upload rate (uvicorn has none) and treats a slower upload as a disconnect. The slow-upload proof sends 8 KiB/s.
    - After rejecting a request whose body hasn't been read, Kestrel waits up to 5 s for the rest of the body before closing; uvicorn closes at once. The client gets the response first either way.
-   - Signal exits appear as 128+n (137 for SIGKILL) instead of Python's negative numbers; the runbook is updated.
+   - Signal exits appear as 128+n (137 for SIGKILL). The README documents this for admin replay. The runbook follows in phase g.
+   - On an unexpected admin error, both CLIs exit 1. The .NET CLI prints only the exception type name to avoid exposing parameters. Python prints a traceback (spec-api §13).
+   - Only `admin requeue` and `admin replay` require `S3_ENDPOINT`. Python required it for all admin commands when importing the configuration.
+   - `admin list` always prints UTC (`+00:00`). Psycopg uses the session `TimeZone`. Output is identical with the shipped UTC Postgres.
    - RabbitMQ.Client's confirm tracking adds an `x-dotnet-pub-seq-no` header to each message. The app ignores it, and a message still means only "look at this job". The relay doesn't subscribe to RabbitMQ.Client's own tracing, so the stored trace context is kept.
    - **Broker restart (FS-3, FS-7, C7).** RabbitMQ.Client waits for the delivery handler to return.
      An active job finishes on its current attempt. The worker has no consumer until the job ends
@@ -345,7 +348,7 @@ Anything I can't run goes under "Not verified", as before.
   - **Decisions.** Both Alembic revisions ship as SQL files. Migration session lock 714129
     spans separate transactions for each revision in `schema_migrations`. Use `migrate down 0`
     for an empty application schema. One Npgsql data source uses a pool of up to 15 connections
-    and a 30 s timeout. Disable GSS encryption negotiation because the password-based deployment
+    and a 30 s connection timeout. Disable GSS encryption negotiation because the password-based deployment
     lacks libgssapi and probing it wrote native diagnostics outside the JSON logger. Phase c
     added the shared checkout check in §4.6, including for the first request after a restart.
   - **HTTP and storage.** Keep the API's 30 s shutdown timeout and the minimum body data
@@ -376,16 +379,17 @@ Anything I can't run goes under "Not verified", as before.
     and `test_admin.py`. The Idempotency-Key parameter is already in the OpenAPI contract.
     Phase e adds the trace assertions in `test_multipart_and_receipt` and the telemetry proof. Until then trace
     columns are NULL and the only dispatch header is x-correlation-id. Phase f covers
-    kind. Phase g adds the example and description assertions from `test_documented_errors`
-    and `test_integration_guide` and the runbook checks.
+    kind. Phase d review added the example and description assertions from `test_documented_errors`
+    and `test_integration_guide`. Phase g adds the runbook checks.
   - **Review fixes.** Of 18 findings, 13 were fixed in full. F5 and F6 were fixed for docs
     routes, OpenAPI and target length. Their remaining differences and three routing findings
     are in §4.5. HEAD follows Python (200 for the four documentation routes, 405 for health
     and conversion routes). Locked restore, format, build, 288 unit tests and 40 integration
     tests passed. Direct script invocation also passed. Both migrated schema dumps matched
     after excluding migration bookkeeping and random dump guards. Of 428 HTTP cases, 381
-    matched and 47 differed under §§3, 4.4–4.5 and phase g (§8). Only five operation
-    descriptions and 41 example fields differed in OpenAPI. `src/` has 3,203 C# lines
+    matched and 47 differed. The OpenAPI document omitted five operation descriptions
+    and 41 example fields. Phase d review fixed those omissions. The other differences
+    are covered by §§3 and 4.4–4.5. `src/` has 3,203 C# lines
     excluding SDK output.
 
 - **Phase c: done** (2026-12-20). Added `worker` and `housekeeper`, RabbitMQ.Client
@@ -457,10 +461,109 @@ Anything I can't run goes under "Not verified", as before.
     SeaweedFS storage. Reduced proof 3 passed with a peak of 72,269,824 API bytes.
     `src/` has 3,978 C# lines excluding SDK output.
 
-**Next** is phase d.
+- **Phase d: done** (2026-12-21). Added `parquet-service admin`, limits and idempotency.
+  The README covers Expect, keys and a future JWT authenticator. The phase b schema
+  already has the two key slots, grants, buckets, unique client/key pair and full
+  Content-Type column. No migration or new package was needed. There are 4,240 C#
+  lines in `src/` excluding SDK output.
+  - **Admission.** Authenticate, check media and parse options before checking the
+    first Idempotency-Key. Compare printable Latin-1 keys per client and compare
+    options by JSON value so jsonb key order cannot affect the result. A matching
+    request returns the current job before size, capacity, rate or storage checks.
+    Otherwise check declared size, client and global unfinished counts, then take
+    a local semaphore slot without waiting. Debit the submit bucket inside the slot.
+    Authentication charges every authenticated GET, including errors. Each Postgres
+    debit has its own transaction so rejection preserves the balance and refill time.
+  - **Receipt.** Under transaction lock 714128, repeat replay before capacity.
+    On a race loss or a known rejection, delete only that request's input before
+    releasing the slot. Leave the object for the orphan sweep on an ambiguous
+    database failure because the transaction may have committed.
+  - **Admin.** Lock the client row when choosing the lowest free slot. Store the
+    SHA-256 digest and print the 43-character base64url secret only after commit.
+    Each secret encodes 32 random bytes.
+    Accept Unicode decimal limits using the existing digit table. Requeue retains
+    the attempt and holds the row lock through the storage check so a missing
+    input rolls back the update, event and dispatch. Replay streams the input into
+    a private job directory and runs the recorded argument list with inherited
+    standard streams. Signal exits follow §4.5. Unexpected failures use the CLI's
+    exception type alone to avoid exposing parameters. `admin objects PREFIX` (§4.2)
+    comes with the phase f kind proofs.
+  - **Checks.** Locked `make restore` and `make check` passed on macOS arm64 with
+    clean formatting, zero build warnings, 299 unit tests and the proof runner checks.
+    Compose config and integration script syntax passed. After a fresh image build,
+    `make integration` passed the migration round trip, 57 tests before consumers
+    started and 10 worker and broker tests. These include rollback of the event
+    and dispatch on an S3 404 and replay exit 137 for a child killed by SIGKILL.
+    A separate fresh stack passed all eight limits and five idempotency cases.
+  - **Proof 7.** Direct Kestrel sockets with `Expect: 100-continue` received 401,
+    415, 400, 413, both 429s, both capacity and slot 503s, 422 or a replayed 202
+    first. Eight accepted sockets received 100 and held their slots. Rejections
+    returned Retry-After 5 for capacity and slots, and 1–60 for the one-token
+    budgets. Rejected debits left both bucket rows unchanged.
+  - **Proof 8.** Oversized replay returned the original Location before 100.
+    Four uploads held mid-body with one key and one unfinished job allowed
+    returned the same id with three replay headers. One input, job, received
+    event and dispatch remained. Separate races verified cleanup on 422 and 429.
+    A forced event insert failure rolled back the job and dispatch and left the input.
+  - **Compose proofs.** With `CSV_MIB=128`, proof 4 passed after killing the worker.
+    Attempt 2 produced 131,071 rows, all six expected events and one result.
+    Proof 5 passed after wiping RabbitMQ. Both jobs succeeded on attempt 1 and
+    the lost dispatch was resent. Proof 9 passed with `csv_field_count` on line 3
+    at attempt 1 and no private cell in the error.
+  - **Smoke.** `make up`, create, list, use, rotate, revoke, grant, ungrant, limits,
+    replay, requeue and `make down` passed on arm64 Colima. Replay produced Parquet
+    for a valid job and exited 2 for a malformed one. Requeue ran the latter again
+    on attempt 2. A second API process with unreachable storage replayed an oversized
+    request and shared both depleted budgets. With one slot and a global cap of one,
+    a held upload blocked only its own process. A job on the other process filled
+    capacity, giving `service_busy` before the slot check and again at receipt.
+  - **Review fixes.** Locked `make restore`, `make check` (304 unit tests and the
+    proof runner checks) and `make build` passed. `make integration` passed the
+    migration round trip, 61 tests before consumers started and 10 worker and
+    broker tests. There are 4,327 C# lines in `src/` excluding SDK output.
+    - **FS-1.** Finish S3 initiation independently of request cancellation so the
+      abort path has the upload ID. Cancelling during initiation in the unit test
+      caused one abort. 600 live hang-ups left zero unfinished uploads or orphans.
+    - **FS-2.** Grow the buffer as bytes arrive, up to 16 MiB, then reuse it.
+      Unit tests checked capacity and reuse across parts. With 64 slots and a
+      512 MiB limit, 48 held requests each received 100 then 202. The API used
+      43.24 MiB while held. The README gives the worst-case part buffer budget.
+    - **FS-3.** Set Npgsql's command timeout to zero to match psycopg. Keep the
+      30 s connect timeout. A receipt still waiting after 35 s returned 202 on
+      release. The live 45 s lock test left one job, one input and no orphan.
+    - **DF-1 (RB11).** Restored operation descriptions and examples, generating
+      problem examples from the same catalogue as runtime responses. The live
+      document matched `.port/openapi-python.json` field for field. All 347
+      differential cases ran with 265 identical, zero hard differences and
+      none missing. Seven cases showed the admin error output covered by §4.5.
+    - **Admission and receipt.** Checked the full 422 status line and two
+      `uploads_busy` responses with an unchanged submit balance and refill time.
+      Two completed requests with one key waited on lock 714128 in `pg_locks`
+      and produced one job and one replay. Filling global capacity after 100
+      returned 503 with Retry-After 5 and left the input listing unchanged.
+    - **Admin.** Recorded error output, storage configuration and UTC timestamps
+      in §4.5. Tested the README commands on Colima with `docker-compose`.
+      One-off API containers handled keys, grants, limits and requeue. Both
+      replay examples exited 0 on a small CSV. The worker shell showed disk-backed
+      scratch, a 4 GiB limit, Parquet output and a successful report.
+  - **Claude's check** (2026-12-21, after the review fixes). Locked restore and
+    `make check` (304 unit tests), `make integration` (61 + 10), proof 4 at the full
+    500 MiB, proofs 5 and 9, the 347-case differential against the Python stack (265
+    identical, 0 hard differences, the rest under §4 and the phase b trace deferral),
+    and the three review scenarios: 600 hang-ups during upload start left no
+    unfinished upload, 48 held uploads with 64 slots all got 100 then 202, and an
+    upload waiting 44 s on lock 714128 got 202 with no orphan. Nothing was left running.
+
+**Next** is phase e.
 
 ## Not verified
 
+- Phase d exercised Expect directly against Kestrel. Gateway behaviour stays in
+  phase f. The four-way race used one API process. The two-process checks covered
+  shared buckets, replay, capacity and independent slots. No lost commit reply
+  or storage delete failure was injected. The initial phase d proof 4 used
+  128 MiB. The reviewer also reported a 500 MiB run before these fixes.
+  Proofs 4, 5 and 9 were not rerun for the review fixes.
 - Full-size proof 3 was deliberately skipped for disk space. The reduced run does
   not establish the API memory bound for 500 MiB CSV, its base64 JSON or ≥150 MiB
   XLSX. The 900 s and 1500 s deadlines and the full 1190 s shutdown window were
@@ -469,7 +572,7 @@ Anything I can't run goes under "Not verified", as before.
 - **TPC-5 (phase e).** Reduced proof 3 ran without telemetry export. Repeat with OTLP
   enabled before comparing API peaks with Python. The AMQP checks used plain loopback
   connections, with no broker TLS test.
-- Phases b and c ran locally. Hosted Actions and linux/amd64 remain unverified.
+- Phases b through d ran locally. Hosted Actions and linux/amd64 remain unverified.
   The review checked connection option mapping and connected with `sslmode=disable`. It did
   not exercise a TLS-enabled database or certificate validation.
 

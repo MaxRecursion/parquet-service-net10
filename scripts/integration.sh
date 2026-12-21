@@ -13,6 +13,7 @@ export TMPDIR="$PWD/.tools/tmp"
 
 export COMPOSE_PROJECT_NAME="parquet-net10-test-$(openssl rand -hex 6)"
 export DB_PORT=45432 S3_PORT=48333 API_PORT=48000 MAX_UPLOAD_BYTES=17825792
+export MAX_UNFINISHED_JOBS=200 UPLOAD_SLOTS=8
 export AMQP_PORT=45673 MGMT_PORT=45672 AMQP_URL=amqp://parquet:local-mq-only@127.0.0.1:45673/
 export AWS_ACCESS_KEY_ID=parquet-local AWS_SECRET_ACCESS_KEY=local-storage-only
 export DATABASE_URL="postgresql://parquet:local-db-only@127.0.0.1:$DB_PORT/parquet"

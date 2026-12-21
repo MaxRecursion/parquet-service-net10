@@ -9,25 +9,31 @@ namespace ParquetService.Tests;
 
 public sealed class StorageTests
 {
-    private sealed class FakeS3(string? fail = null) : AmazonS3Client("unused", "unused", Amazon.RegionEndpoint.USEast1)
+    private sealed class FakeS3(string? fail = null, Action? onInitiate = null) : AmazonS3Client("unused", "unused", Amazon.RegionEndpoint.USEast1)
     {
         internal List<string> Parts { get; } = [];
         internal int Completed { get; private set; }
         internal int Aborted { get; private set; }
         internal readonly AmazonS3Exception Failure = new("original");
-        private byte[]? buffer;
+        internal byte[]? Buffer { get; private set; }
+        internal List<long> Sizes { get; } = [];
 
         public override Task<InitiateMultipartUploadResponse> InitiateMultipartUploadAsync(
-            InitiateMultipartUploadRequest request, CancellationToken cancellationToken = default) =>
-            Task.FromResult(new InitiateMultipartUploadResponse { UploadId = "test" });
+            InitiateMultipartUploadRequest request, CancellationToken cancellationToken = default)
+        {
+            onInitiate?.Invoke();
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.FromResult(new InitiateMultipartUploadResponse { UploadId = "test" });
+        }
 
         public override Task<UploadPartResponse> UploadPartAsync(UploadPartRequest request, CancellationToken cancellationToken = default)
         {
             var stream = Assert.IsType<MemoryStream>(request.InputStream);
-            buffer ??= stream.GetBuffer();
-            Assert.Same(buffer, stream.GetBuffer());
-            Assert.Equal(Parts.Count + 1, request.PartNumber);
-            Parts.Add(Encoding.ASCII.GetString(stream.ToArray()));
+            Buffer ??= stream.GetBuffer();
+            Assert.Same(Buffer, stream.GetBuffer());
+            Assert.Equal(Sizes.Count + 1, request.PartNumber);
+            Sizes.Add(stream.Length);
+            if (stream.Length <= 16) Parts.Add(Encoding.ASCII.GetString(stream.ToArray()));
             if (fail == "part") throw Failure;
             return Task.FromResult(new UploadPartResponse { ETag = "etag" });
         }
@@ -35,7 +41,7 @@ public sealed class StorageTests
         public override Task<CompleteMultipartUploadResponse> CompleteMultipartUploadAsync(
             CompleteMultipartUploadRequest request, CancellationToken cancellationToken = default)
         {
-            Assert.Equal(Parts.Count, request.PartETags.Count);
+            Assert.Equal(Sizes.Count, request.PartETags.Count);
             if (fail == "complete") throw Failure;
             Completed++;
             return Task.FromResult(new CompleteMultipartUploadResponse());
@@ -87,6 +93,41 @@ public sealed class StorageTests
         Assert.Equal(parts.Split('|'), s3.Parts);
         Assert.Equal(1, s3.Completed);
         Assert.Equal(0, s3.Aborted);
+    }
+
+    [Fact]
+    public async Task DisconnectDuringInitiationAbortsTheReturnedUpload()
+    {
+        using var disconnect = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        using var s3 = new FakeS3(onInitiate: disconnect.Cancel);
+        var pipe = new Pipe();
+        await pipe.Writer.CompleteAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            Storage.UploadAsync(s3, "bucket", "inputs/file", pipe.Reader, 16, disconnect.Token));
+        Assert.Empty(s3.Parts);
+        Assert.Equal(0, s3.Completed);
+        Assert.Equal(1, s3.Aborted);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(5)]
+    [InlineData(16385)]
+    [InlineData((16 << 20) + 1)]
+    public async Task BufferGrowsWithInputAndStopsAtOnePart(int bytes)
+    {
+        using var s3 = new FakeS3();
+        var token = TestContext.Current.CancellationToken;
+        var pipe = new Pipe();
+        var upload = Storage.UploadAsync(s3, "bucket", "inputs/file", pipe.Reader, bytes, token);
+        byte[] block = new byte[16384];
+        for (int left = bytes; left > 0; left -= block.Length)
+            await pipe.Writer.WriteAsync(block.AsMemory(0, Math.Min(block.Length, left)), token);
+        await pipe.Writer.CompleteAsync();
+        await upload;
+        const int part = 16 << 20;
+        Assert.InRange(s3.Buffer!.Length, Math.Min(bytes, part), Math.Min(bytes * 2, part));
+        Assert.Equal(bytes > part ? [part, 1L] : new long[] { bytes }, s3.Sizes);
     }
 
     [Theory]

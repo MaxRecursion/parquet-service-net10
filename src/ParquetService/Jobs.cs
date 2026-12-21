@@ -1,12 +1,13 @@
 using System.Text.Json;
 using Npgsql;
 using NpgsqlTypes;
+using ParquetService.Api;
 using ParquetService.Convert;
 
 namespace ParquetService;
 
-internal sealed record Submission(Guid Id, string Client, string Format, string ContentType,
-    Options Options, string? Filename, string CorrelationId)
+internal sealed record Submission(Guid Id, Principal Client, string Format, string ContentType,
+    string Options, string? Filename, string CorrelationId, string? IdempotencyKey)
 {
     internal string InputKey => $"inputs/{Id}";
 }
@@ -67,13 +68,18 @@ internal static class Jobs
         output_deleted_at, content_type
         """;
 
-    internal static async Task<Job> CreateAsync(Db db, Submission input, long size, string sha256)
+    internal static async Task<Job> CreateAsync(Db db, Submission input, long size, string sha256, long maxJobs)
     {
         await using var conn = await db.OpenConnectionAsync();
         await using var tx = await conn.BeginTransactionAsync();
         await using var gate = new NpgsqlCommand("SELECT pg_advisory_xact_lock(714128)", conn, tx);
         await gate.ExecuteNonQueryAsync();
-        // Phase d rechecks replay and capacity here, under the lock.
+        if (await Limits.ReplayAsync(conn, tx, input) is { } existing)
+        {
+            await tx.CommitAsync();
+            return existing;
+        }
+        await Limits.CapacityAsync(conn, tx, input.Client, maxJobs);
         await using var insert = new NpgsqlCommand($"""
             INSERT INTO jobs (state, client_id, format, content_type, options, filename, idempotency_key,
                               id, correlation_id, traceparent, tracestate, input_key, input_bytes, input_sha256)
@@ -82,12 +88,12 @@ internal static class Jobs
             RETURNING {Columns}
             """, conn, tx);
         var p = insert.Parameters;
-        p.AddWithValue("client_id", input.Client);
+        p.AddWithValue("client_id", input.Client.Id);
         p.AddWithValue("format", input.Format);
         p.AddWithValue("content_type", input.ContentType);
-        p.AddWithValue("options", NpgsqlDbType.Jsonb, Command.Json(input.Options.AsJson()));
+        p.AddWithValue("options", NpgsqlDbType.Jsonb, input.Options);
         p.AddWithValue("filename", NpgsqlDbType.Text, (object?)input.Filename ?? DBNull.Value);
-        p.AddWithValue("idempotency_key", NpgsqlDbType.Text, DBNull.Value);
+        p.AddWithValue("idempotency_key", NpgsqlDbType.Text, (object?)input.IdempotencyKey ?? DBNull.Value);
         p.AddWithValue("id", input.Id);
         p.AddWithValue("correlation_id", input.CorrelationId);
         p.AddWithValue("traceparent", NpgsqlDbType.Text, DBNull.Value);
@@ -153,6 +159,22 @@ internal static class Jobs
     {
         await using var reader = await cmd.ExecuteReaderAsync(token);
         return await reader.ReadAsync(token) ? Job.Read(reader) : null;
+    }
+
+    internal static async Task<string?> RequeueAsync(NpgsqlTransaction tx, Guid id)
+    {
+        await using var cmd = new NpgsqlCommand($"""
+            UPDATE jobs SET state='QUEUED', error_code=NULL, error_message=NULL, error_hint=NULL, error_line=NULL,
+                   error_column=NULL, worker=NULL, queued_at=now(), started_at=NULL, finished_at=NULL
+             WHERE jobs.id = @id AND jobs.state = 'FAILED' AND jobs.input_deleted_at IS NULL
+            RETURNING {Columns}
+            """, tx.Connection, tx);
+        cmd.Parameters.AddWithValue("id", id);
+        var job = await ReturningAsync(cmd);
+        if (job == null) return null;
+        await EventAsync(tx, job, "requeued", "admin");
+        await DispatchAsync(tx, job);
+        return job.InputKey;
     }
 
     internal static async Task<Job?> ClaimAsync(Db db, Guid id)

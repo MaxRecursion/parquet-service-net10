@@ -18,6 +18,17 @@ internal sealed class ApiKeys(Db db) : IAuthenticator
     {
         var key = context.Request.Headers["X-API-Key"].FirstOrDefault();
         if (string.IsNullOrEmpty(key)) throw new ConversionError("unauthenticated");
+        var (client, reads) = await LookupAsync(key);
+        var ids = Log.For(context);
+        ids.ClientId = client.Id;
+        if (context.Request.RouteValues.ContainsKey("job_id"))
+            ids.JobId = Endpoints.JobId(context).ToString();
+        if (HttpMethods.IsGet(context.Request.Method)) await Limits.ConsumeAsync(db, client.Id, "read", reads);
+        return client;
+    }
+
+    private async Task<(Principal Client, int Reads)> LookupAsync(string key)
+    {
         await using var conn = await db.OpenConnectionAsync();
         await using var cmd = new NpgsqlCommand("""
             SELECT clients.* FROM clients JOIN api_keys ON clients.id = api_keys.client_id
@@ -26,12 +37,7 @@ internal sealed class ApiKeys(Db db) : IAuthenticator
         cmd.Parameters.AddWithValue("hash", SHA256.HashData(Encoding.UTF8.GetBytes(key)));
         await using var row = await cmd.ExecuteReaderAsync();
         if (!await row.ReadAsync()) throw new ConversionError("unauthenticated");
-        string id = (string)row["id"];
-        var ids = Log.For(context);
-        ids.ClientId = id;
-        if (context.Request.RouteValues.ContainsKey("job_id"))
-            ids.JobId = Endpoints.JobId(context).ToString();
-        // Phase d charges authenticated GETs here, including invalid pages and invisible jobs.
-        return new(id, row["submissions_per_minute"] as int? ?? 10, row["max_unfinished_jobs"] as int? ?? 20);
+        return (new Principal((string)row["id"], row["submissions_per_minute"] as int? ?? 10,
+            row["max_unfinished_jobs"] as int? ?? 20), row["reads_per_minute"] as int? ?? 120);
     }
 }

@@ -17,6 +17,8 @@ x-service: &service
     DATABASE_URL: postgresql://parquet:local-db-only@postgres/parquet
     S3_ENDPOINT: http://seaweedfs:8333
     MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-734003200}
+    MAX_UNFINISHED_JOBS: ${MAX_UNFINISHED_JOBS:-200}
+    UPLOAD_SLOTS: ${UPLOAD_SLOTS:-8}
   mem_limit: 512m
 
 services:

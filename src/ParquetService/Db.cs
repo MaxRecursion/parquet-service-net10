@@ -60,7 +60,8 @@ internal sealed class Db : IAsyncDisposable
             Database = Uri.UnescapeDataString(uri.AbsolutePath[1..]),
             MaxPoolSize = 15,
             GssEncryptionMode = GssEncryptionMode.Disable,
-            Timeout = 30
+            Timeout = 30,
+            CommandTimeout = 0 // Like psycopg, wait for locks until release or cancellation.
         };
         foreach (var (name, value) in Api.QueryString.Parse(uri.Query))
         {

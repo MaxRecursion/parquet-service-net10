@@ -8,6 +8,7 @@ try
 {
     switch (args)
     {
+        case ["admin", ..]: return await Admin.RunAsync(args[1..]);
         case ["convert", ..]: return Command.Run(args[1..]);
         case ["worker" or "housekeeper"]: return await Messaging.RunAsync(args[0]);
         case ["api"]: await Endpoints.RunAsync(); break;
@@ -16,7 +17,7 @@ try
             using (var client = new HttpClient { Timeout = TimeSpan.FromSeconds(3) })
                 return await client.GetStringAsync(new Uri("http://127.0.0.1:8000/healthz")) == "\"ok\"" ? 0 : 1;
         default:
-            Console.Error.WriteLine("usage: parquet-service {api|worker|housekeeper|migrate|convert|healthcheck} [args]");
+            Console.Error.WriteLine("usage: parquet-service {api|worker|housekeeper|admin|migrate|convert|healthcheck} [args]");
             return 1;
     }
     return 0;

@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Text;
 using Amazon.S3;
 using Microsoft.AspNetCore.Http.Features;
@@ -21,7 +20,9 @@ internal static class Endpoints
         await db.CheckSchemaAsync();
         using var s3 = Storage.Open(Db.Required("S3_ENDPOINT"));
         string bucket = Environment.GetEnvironmentVariable("S3_BUCKET") ?? "conversions";
-        long maxBytes = long.Parse(Environment.GetEnvironmentVariable("MAX_UPLOAD_BYTES") ?? "734003200", CultureInfo.InvariantCulture);
+        long maxBytes = (long)PyCompat.Integer(Environment.GetEnvironmentVariable("MAX_UPLOAD_BYTES") ?? "734003200");
+        long maxJobs = (long)PyCompat.Integer(Environment.GetEnvironmentVariable("MAX_UNFINISHED_JOBS") ?? "200");
+        using var slots = new SemaphoreSlim((int)PyCompat.Integer(Environment.GetEnvironmentVariable("UPLOAD_SLOTS") ?? "8"));
         var builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders().AddProvider(new Log.Diagnostics());
         builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(30));
@@ -42,7 +43,7 @@ internal static class Endpoints
         await using var app = builder.Build();
         app.Use(ObserveAsync);
         Docs.Map(app);
-        MapRoutes(app, new ApiKeys(db), db, s3, bucket, maxBytes);
+        MapRoutes(app, new ApiKeys(db), db, s3, bucket, maxBytes, maxJobs, slots);
         await app.RunAsync();
     }
 
@@ -50,19 +51,40 @@ internal static class Endpoints
         ((string)ctx.Request.RouteValues["job_id"]!).Replace("-", "", StringComparison.Ordinal), "N");
 
     internal static void MapRoutes(WebApplication app, IAuthenticator auth, Db db,
-        AmazonS3Client s3, string bucket, long maxBytes)
+        AmazonS3Client s3, string bucket, long maxBytes, long maxJobs, SemaphoreSlim slots)
     {
         // A single HttpContext would select the RequestDelegate overload, invisible to API Explorer.
         app.MapGet("/healthz", (HttpContext ctx, CancellationToken _) => Problems.JsonAsync(ctx, "ok")).WithName("Health");
         app.MapPost(Base, async (HttpContext ctx, CancellationToken token) =>
         {
             var client = await auth.AuthenticateAsync(ctx);
-            var input = Preflight(ctx, client, maxBytes);
-            // Phase d takes the upload slot and debits the submit bucket here.
-            var (size, digest) = await Storage.UploadAsync(s3, bucket, input.InputKey,
-                ctx.Request.BodyReader, maxBytes, token);
-            // Never delete on a DB failure. A lost commit reply leaves the outcome unknown.
-            var job = await Jobs.CreateAsync(db, input, size, digest);
+            var input = Preflight(ctx, client);
+            var job = await Limits.CheckAsync(db, input, ctx.Request, maxBytes, maxJobs);
+            if (job == null)
+            {
+                if (!slots.Wait(0, CancellationToken.None)) throw new ConversionError("uploads_busy");
+                try
+                {
+                    await Limits.ConsumeAsync(db, client.Id, "submit", client.Rate);
+                    var (size, digest) = await Storage.UploadAsync(s3, bucket, input.InputKey,
+                        ctx.Request.BodyReader, maxBytes, token);
+                    try { job = await Jobs.CreateAsync(db, input, size, digest, maxJobs); }
+                    catch (ConversionError)
+                    {
+                        // Only a known rejection is safe to clean up. A commit reply may be lost.
+                        await s3.DeleteObjectAsync(bucket, input.InputKey, CancellationToken.None);
+                        throw;
+                    }
+                    if (job.Id != input.Id) await s3.DeleteObjectAsync(bucket, input.InputKey, CancellationToken.None);
+                }
+                finally { slots.Release(); }
+            }
+            if (job.Id != input.Id)
+            {
+                ctx.Response.Headers["Idempotent-Replayed"] = "true";
+                ctx.Response.Headers.Connection = "close";
+                Log.For(ctx).JobId = job.Id.ToString();
+            }
             ctx.Response.Headers.Location = $"{Base}/{job.Id}";
             await Problems.JsonAsync(ctx, job.Public, 202);
         }).WithName("Submit");
@@ -86,7 +108,7 @@ internal static class Endpoints
         }).WithName("Result");
     }
 
-    private static Submission Preflight(HttpContext ctx, Principal client, long maxBytes)
+    private static Submission Preflight(HttpContext ctx, Principal client)
     {
         var request = ctx.Request;
         var parts = (request.Headers.ContentType.FirstOrDefault() ?? "").Split(';', 2);
@@ -105,10 +127,9 @@ internal static class Endpoints
         var options = Options.Parse(format, query);
         string contentType = parts.Length == 1 ? media : media + ";" + parts[1].Trim();
         var ids = Log.For(ctx);
-        var input = new Submission(Uuid7.New(), client.Id, format, contentType, options, filename, ids.CorrelationId);
+        var input = new Submission(Uuid7.New(), client, format, contentType, Command.Json(options.AsJson()),
+            filename, ids.CorrelationId, request.Headers["Idempotency-Key"].FirstOrDefault());
         ids.JobId = input.Id.ToString();
-        // Phase d checks replay before declared size, then client and global capacity.
-        if ((request.ContentLength ?? 0) > maxBytes) throw new ConversionError("body_too_large");
         return input;
     }
 

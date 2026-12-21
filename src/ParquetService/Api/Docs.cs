@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.OpenApi;
 using Microsoft.OpenApi;
@@ -94,8 +95,92 @@ internal static class Docs
 
     private static OpenApiSchema Text(string? format = null) => new() { Type = JsonSchemaType.String, Format = format };
 
-    private static OpenApiParameter Parameter(string name, OpenApiSchema schema, ParameterLocation location = ParameterLocation.Query) =>
-        new() { Name = name, In = location, Schema = schema, Required = location == ParameterLocation.Path };
+    private static OpenApiParameter Parameter(string name, OpenApiSchema schema, ParameterLocation location = ParameterLocation.Query,
+        JsonNode? example = null) =>
+        new() { Name = name, In = location, Schema = schema, Required = location == ParameterLocation.Path, Example = example };
+
+    private const string SampleId = "019ec3ca-a270-7333-a111-cddca75da5e1";
+    private const string SampleUrl = Endpoints.Base + "/" + SampleId;
+
+    private static JsonNode Example(string operation)
+    {
+        var job = new
+        {
+            id = SampleId,
+            links = new { self = SampleUrl, result = SampleUrl + "/result" },
+            state = "QUEUED",
+            attempt = 0,
+            format = "csv"
+        };
+        return operation switch
+        {
+            "Health" => "ok",
+            "Result" => "PAR1…PAR1",
+            "History" => JsonSerializer.SerializeToNode(new { items = new[] { job } })!,
+            _ => JsonSerializer.SerializeToNode(job)!
+        };
+    }
+
+    private static string Description(string operation) => operation switch
+    {
+        "Health" => "GET /healthz checks process liveness without credentials or dependency checks.",
+        "Submit" => """
+            POST /v1/conversions accepts one raw file or JSON-wrapped CSV (default 700 MiB max).
+
+            Send Expect: 100-continue with Content-Length to allow early rejection before upload
+            (best effort through proxies). Reuse a printable Idempotency-Key only for identical
+            retries. A match returns 202 with Idempotent-Replayed: true without comparing bytes.
+            Changing filename, options or Content-Type with that key returns 422. Poll Location.
+
+            Defaults are header=true and types=infer. Use header=false for generated names,
+            types=text for strings or columns for JSON overrides such as {"id":"VARCHAR"}.
+            CSV accepts delimiter (one character, default comma, or tab) and encoding (charset,
+            default UTF-8, omit for JSON text). XLSX accepts sheet by name. Supply strptime
+            patterns for date_format and timestamp_format. URL-encode query values.
+            """,
+        "History" => """
+            GET /v1/conversions?limit=10 lists own and granted jobs newest first.
+
+            Pass next_cursor as cursor on the next request until it is null.
+            """,
+        "Status" => $"""
+            GET {SampleUrl} returns job progress.
+
+            Poll QUEUED or RUNNING until SUCCEEDED (fetch links.result) or FAILED
+            (inspect error.code, message, hint, line and column).
+            """,
+        "Result" => $"""
+            GET {SampleUrl}/result streams Parquet.
+
+            Save the binary attachment after SUCCEEDED. Results expire after seven days.
+            """,
+        _ => throw new InvalidOperationException()
+    };
+
+    private static void AddProblems(OpenApiResponses responses, string operation)
+    {
+        string[] codes = operation switch
+        {
+            "Submit" => ["invalid_option", "unsupported_media_type", "unsupported_excel_format", "body_too_large",
+                "storage_unavailable", "disconnected", "idempotency_key_reused", "too_many_unfinished_jobs",
+                "service_busy", "uploads_busy"],
+            "History" => ["invalid_page"],
+            "Result" => ["not_found", "result_expired", "result_unavailable", "storage_unavailable"],
+            _ => ["not_found"]
+        };
+        string[] common = ["rate_limited", "unauthenticated", "database_unavailable", "internal_error", "method_not_allowed"];
+        foreach (var group in codes.Concat(common).GroupBy(code => Problems.Catalogue[code].Status))
+        {
+            var media = new OpenApiMediaType { Examples = new Dictionary<string, IOpenApiExample>() };
+            foreach (string code in group)
+                media.Examples[code] = new OpenApiExample { Value = JsonSerializer.SerializeToNode(Problems.Document(code, "batch-42")) };
+            responses[group.Key.ToString(System.Globalization.CultureInfo.InvariantCulture)] = new OpenApiResponse
+            {
+                Description = Problems.Catalogue[group.First()].Title,
+                Content = new Dictionary<string, OpenApiMediaType> { ["application/problem+json"] = media }
+            };
+        }
+    }
 
     private static void Describe(OpenApiDocument doc)
     {
@@ -148,7 +233,8 @@ internal static class Docs
                 bool result = path.EndsWith("/result", StringComparison.Ordinal);
                 bool health = path == "/healthz";
                 operation.Tags?.Clear();
-                operation.Summary = operation.OperationId;
+                operation.Summary = operation.OperationId!;
+                operation.Description = Description(operation.Summary);
                 operation.OperationId = (operation.Summary + path.Replace('/', '_').Replace('{', '_').Replace('}', '_')
                     + "_" + method.Method).ToLowerInvariant();
                 string title = System.Globalization.CultureInfo.InvariantCulture.TextInfo.ToTitleCase(operation.OperationId.Replace('_', ' '));
@@ -159,6 +245,7 @@ internal static class Docs
                     {
                         [result ? Endpoints.Parquet : "application/json"] = new()
                         {
+                            Example = Example(operation.Summary),
                             Schema = result ? null : new OpenApiSchema
                             {
                                 Type = health ? JsonSchemaType.String : JsonSchemaType.Object,
@@ -170,30 +257,19 @@ internal static class Docs
                 operation.Responses = new() { [post ? "202" : "200"] = success };
                 if (health) continue;
                 operation.Security = [new OpenApiSecurityRequirement { [new OpenApiSecuritySchemeReference("APIKeyHeader", doc)] = [] }];
-                int[] statuses = post ? [400, 413, 415, 422] : result ? [404, 409, 410] : path == Endpoints.Base ? [400] : [404];
-                foreach (int status in statuses.Concat([401, 405, 429, 503, 500]))
-                    operation.Responses[status.ToString(System.Globalization.CultureInfo.InvariantCulture)] = new OpenApiResponse
-                    {
-                        Description = status switch
-                        {
-                            422 => "Unprocessable Content",
-                            429 => "Too Many Requests",
-                            _ => Problems.Catalogue.Values.First(v => v.Status == status).Title
-                        },
-                        Content = new Dictionary<string, OpenApiMediaType> { ["application/problem+json"] = new() }
-                    };
+                AddProblems(operation.Responses, operation.Summary);
                 if (post)
                 {
                     operation.Parameters = [.. Options.Keys.Append("filename").Select(name => Parameter(name, Text())),
-                        Parameter("Idempotency-Key", new OpenApiSchema { Type = JsonSchemaType.String, MinLength = 1, MaxLength = 255 }, ParameterLocation.Header),
-                        Parameter("Expect", Text(), ParameterLocation.Header)];
+                        Parameter("Idempotency-Key", new OpenApiSchema { Type = JsonSchemaType.String, MinLength = 1, MaxLength = 255 }, ParameterLocation.Header, "batch-42"),
+                        Parameter("Expect", Text(), ParameterLocation.Header, "100-continue")];
                     operation.RequestBody = Upload();
                 }
                 else if (path == Endpoints.Base)
                     operation.Parameters = [Parameter("limit", new OpenApiSchema
                     {
                         Type = JsonSchemaType.Integer, Minimum = "1", Maximum = "100", Default = 20
-                    }), Parameter("cursor", Text("uuid"))];
+                    }, example: 10), Parameter("cursor", Text("uuid"), example: SampleId)];
                 else
                 {
                     operation.Parameters = [Parameter("job_id", new OpenApiSchema
@@ -217,10 +293,11 @@ internal static class Docs
         Required = true,
         Content = new Dictionary<string, OpenApiMediaType>
         {
-            ["text/csv"] = new() { Schema = Text("binary") },
-            [Endpoints.Xlsx] = new() { Schema = Text("binary") },
+            ["text/csv"] = new() { Schema = Text("binary"), Example = "id,amount\n1,3.50\n" },
+            [Endpoints.Xlsx] = new() { Schema = Text("binary"), Example = "PK… (binary Excel workbook)" },
             ["application/json"] = new()
             {
+                Example = JsonSerializer.SerializeToNode(new { filename = "sample.csv", encoding = "text", data = "id\n1\n" }),
                 Schema = new OpenApiSchema
                 {
                     Type = JsonSchemaType.Object,

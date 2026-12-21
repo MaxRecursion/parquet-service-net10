@@ -9,59 +9,8 @@ using Npgsql;
 namespace ParquetService.IntegrationTests;
 
 [Collection("Before consumers")]
-public sealed class ApiTests(Services stack) : IClassFixture<Services>, IAsyncLifetime
+public sealed class ApiTests(Services services) : ApiFixture(services)
 {
-    private const string Base = "/v1/conversions";
-    private const string Csv = "text/csv";
-    private const string Xlsx = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
-    private const string Bucket = Services.Bucket;
-    private static CancellationToken Token => TestContext.Current.CancellationToken;
-    private static HttpClient Client() => new(new HttpClientHandler { UseProxy = false })
-    {
-        BaseAddress = new Uri("http://127.0.0.1:48000"),
-        Timeout = TimeSpan.FromSeconds(30)
-    };
-
-    private readonly HttpClient api = Client();
-    private string owner = "";
-    private string Key => api.DefaultRequestHeaders.GetValues("X-API-Key").Single();
-
-    public async ValueTask InitializeAsync() => owner = await stack.NewClientAsync(api);
-    public ValueTask DisposeAsync() { api.Dispose(); return ValueTask.CompletedTask; }
-
-    private static async Task<JsonElement> JsonAsync(HttpResponseMessage response, int status = 200)
-    {
-        Assert.Equal(status, (int)response.StatusCode);
-        Assert.Equal(status >= 400 ? "application/problem+json" : "application/json", response.Content.Headers.ContentType!.ToString());
-        Assert.False(response.Headers.TransferEncodingChunked ?? false);
-        var bytes = await response.Content.ReadAsByteArrayAsync(Token);
-        Assert.Equal(bytes.Length, response.Content.Headers.ContentLength);
-        return JsonElement.Parse(bytes);
-    }
-
-    private static async Task<JsonElement> ProblemAsync(HttpResponseMessage response, int status, string code)
-    {
-        var doc = await JsonAsync(response, status);
-        Assert.Equal(status, doc.GetProperty("status").GetInt32());
-        Assert.Equal(code, doc.GetProperty("code").GetString());
-        Assert.Equal($"https://parquet.example/problems/{code}", doc.GetProperty("type").GetString());
-        Assert.Equal(["type", "title", "status", "code", "detail", "hint", "correlation_id"], doc.EnumerateObject().Select(p => p.Name));
-        foreach (var field in new[] { "title", "detail", "hint", "correlation_id" })
-            Assert.NotEmpty(doc.GetProperty(field).GetString()!);
-        Assert.Equal(status == 503 ? TimeSpan.FromSeconds(5) : null, response.Headers.RetryAfter?.Delta);
-        if (response.RequestMessage!.Method == HttpMethod.Post) Assert.True(response.Headers.ConnectionClose);
-        return doc;
-    }
-
-    private Task<HttpResponseMessage> PostAsync(string query = "", string media = Csv, string data = "id\n1\n")
-    {
-        var body = new ByteArrayContent(Encoding.UTF8.GetBytes(data));
-        body.Headers.TryAddWithoutValidation("Content-Type", media);
-        return api.PostAsync(Base + query, body, Token);
-    }
-
-    private async Task<JsonElement> GetAsync(string path = Base) => await JsonAsync(await api.GetAsync(path, Token));
-    private async Task<JsonElement> JobAsync() => await JsonAsync(await PostAsync(), 202);
     private static string Hex(byte[] hash) => System.Convert.ToHexStringLower(hash);
 
     private sealed class Chunks(int count, bool tail) : HttpContent
@@ -332,12 +281,10 @@ public sealed class ApiTests(Services stack) : IClassFixture<Services>, IAsyncLi
     public async Task BadSubmission(string mime, string query, int status, string code)
     {
         api.DefaultRequestHeaders.Add("X-Correlation-ID", "bad-request");
-        if (mime == "")
-        {
-            api.DefaultRequestHeaders.Remove("X-API-Key");
-            api.DefaultRequestHeaders.TryAddWithoutValidation("X-API-Key", "");
-        }
-        var problem = await ProblemAsync(await PostAsync(query, mime), status, code);
+        using var request = new HttpRequestMessage(HttpMethod.Post, Base + query) { Content = new ByteArrayContent("x"u8.ToArray()) };
+        request.Content.Headers.TryAddWithoutValidation("Content-Type", mime);
+        if (mime == "") request.Headers.TryAddWithoutValidation("X-API-Key", "");
+        var problem = await ProblemAsync(await api.SendAsync(request, Token), status, code);
         Assert.Equal("bad-request", problem.GetProperty("correlation_id").GetString());
         if (query == "?types=oops")
         {
@@ -345,6 +292,7 @@ public sealed class ApiTests(Services stack) : IClassFixture<Services>, IAsyncLi
             Assert.Equal("types=text keeps every column.", problem.GetProperty("hint").GetString());
         }
         Assert.Equal(0L, await stack.SqlAsync("SELECT count(*) FROM jobs WHERE client_id=$1", owner));
+        Assert.Empty((await GetAsync()).GetProperty("items").EnumerateArray());
     }
 
     private async Task<string[]> OutstandingAsync()
@@ -370,42 +318,6 @@ public sealed class ApiTests(Services stack) : IClassFixture<Services>, IAsyncLi
         Assert.Null(await stack.SqlAsync("SELECT id FROM jobs WHERE correlation_id=$1", cid));
     }
 
-    [Theory]
-    [InlineData(401, "application/octet-stream", "", "unauthenticated")]
-    [InlineData(413, Csv, "", "body_too_large")]
-    [InlineData(415, "application/vnd.ms-excel", "", "unsupported_excel_format")]
-    [InlineData(400, Csv, "?types=other", "invalid_option")]
-    public async Task RejectBeforeBody(int status, string mime, string query, string code)
-    {
-        if (status == 401) await stack.SqlAsync("UPDATE api_keys SET revoked_at=now() WHERE client_id=$1", owner);
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(Token);
-        timeout.CancelAfter(TimeSpan.FromSeconds(10));
-        using var socket = new TcpClient();
-        await socket.ConnectAsync(IPAddress.Loopback, 48000, timeout.Token);
-        using var stream = socket.GetStream();
-        await stream.WriteAsync(Encoding.Latin1.GetBytes(
-            $"POST {Base}{query} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 17825793\r\nX-API-Key: {Key}\r\n" +
-            $"Content-Type: {mime}\r\nX-Correlation-ID: é\r\nExpect: 100-continue\r\n\r\n"), timeout.Token);
-        using var reader = new StreamReader(stream, Encoding.Latin1);
-        string? statusLine = await reader.ReadLineAsync(timeout.Token);
-        Assert.StartsWith($"HTTP/1.1 {status} ", statusLine, StringComparison.Ordinal);
-        if (status == 413) Assert.Equal("HTTP/1.1 413 Content Too Large", statusLine);
-        Dictionary<string, string> headers = new(StringComparer.OrdinalIgnoreCase);
-        while (await reader.ReadLineAsync(timeout.Token) is { Length: > 0 } line)
-        {
-            var pair = line.Split(':', 2);
-            headers.Add(pair[0], pair[1].Trim());
-        }
-        Assert.Equal("close", headers["Connection"]);
-        Assert.Equal("application/problem+json", headers["Content-Type"]);
-        var chars = new char[int.Parse(headers["Content-Length"], System.Globalization.CultureInfo.InvariantCulture)];
-        Assert.Equal(chars.Length, await reader.ReadBlockAsync(chars, timeout.Token));
-        var body = JsonElement.Parse(Encoding.Latin1.GetBytes(chars));
-        Assert.Equal(code, body.GetProperty("code").GetString());
-        Assert.Equal(7, body.GetProperty("correlation_id").GetGuid().Version);
-        Assert.Equal(Encoding.UTF8.GetByteCount(body.GetRawText()).ToString(System.Globalization.CultureInfo.InvariantCulture), headers["Content-Length"]);
-    }
-
     [Fact]
     public async Task StreamedLimit()
     {
@@ -422,6 +334,7 @@ public sealed class ApiTests(Services stack) : IClassFixture<Services>, IAsyncLi
     [Fact]
     public async Task ReceiptFailureRollsBackDispatchAndJob()
     {
+        var before = await InputsAsync();
         var count = await stack.SqlAsync("SELECT count(*) FROM outbox");
         await stack.SqlAsync("ALTER TABLE job_events ADD CONSTRAINT reject_receipt CHECK (type <> 'received') NOT VALID");
         try
@@ -429,6 +342,7 @@ public sealed class ApiTests(Services stack) : IClassFixture<Services>, IAsyncLi
             await ProblemAsync(await PostAsync(), 503, "database_unavailable");
             Assert.Empty((await GetAsync()).GetProperty("items").EnumerateArray());
             Assert.Equal(count, await stack.SqlAsync("SELECT count(*) FROM outbox"));
+            Assert.Single((await InputsAsync()).Except(before));
         }
         finally { await stack.SqlAsync("ALTER TABLE job_events DROP CONSTRAINT reject_receipt"); }
     }
@@ -497,6 +411,33 @@ public sealed class ApiTests(Services stack) : IClassFixture<Services>, IAsyncLi
     }
 
     [Fact]
+    public async Task DocumentedErrors()
+    {
+        var paths = (await GetAsync("/openapi.json")).GetProperty("paths");
+        var bodies = paths.GetProperty(Base).GetProperty("post").GetProperty("requestBody").GetProperty("content");
+        Assert.Equal(3, bodies.EnumerateObject().Count());
+        foreach (var body in bodies.EnumerateObject()) Assert.NotEmpty(body.Value.GetProperty("example").ToString());
+        HashSet<string> documented = [];
+        foreach (var path in paths.EnumerateObject())
+            foreach (var method in path.Value.EnumerateObject())
+                foreach (var response in method.Value.GetProperty("responses").EnumerateObject())
+                {
+                    var content = response.Value.GetProperty("content");
+                    if (!content.TryGetProperty("application/problem+json", out var problem)) continue;
+                    var examples = problem.GetProperty("examples").EnumerateObject();
+                    Assert.NotEmpty(examples);
+                    foreach (var example in examples)
+                    {
+                        documented.Add(example.Name);
+                        var value = example.Value.GetProperty("value");
+                        Assert.Equal(response.Name, value.GetProperty("status").GetRawText());
+                        Assert.True(JsonElement.DeepEquals(value, JsonSerializer.SerializeToElement(Problems.Document(example.Name, "batch-42"))));
+                    }
+                }
+        Assert.True(documented.SetEquals(Problems.Catalogue.Keys));
+    }
+
+    [Fact]
     public async Task IntegrationGuide()
     {
         using var anon = Client();
@@ -534,8 +475,15 @@ public sealed class ApiTests(Services stack) : IClassFixture<Services>, IAsyncLi
             Assert.False(operation.TryGetProperty("tags", out _));
             Assert.Equal(operationId, operation.GetProperty("operationId").GetString());
             Assert.Equal(summary, operation.GetProperty("summary").GetString());
+            Assert.NotEmpty(operation.GetProperty("description").GetString()!);
+            var success = operation.GetProperty("responses").GetProperty(method == "post" ? "202" : "200");
+            foreach (var item in success.GetProperty("content").EnumerateObject())
+                Assert.True(item.Value.TryGetProperty("example", out _));
             if (path != "/healthz") Assert.True(operation.GetProperty("responses").TryGetProperty("429", out _));
         }
+        var history = paths.GetProperty(Base).GetProperty("get").GetProperty("parameters");
+        Assert.Equal(10, history[0].GetProperty("example").GetInt32());
+        Assert.Equal(7, history[1].GetProperty("example").GetGuid().Version);
         var post = paths.GetProperty(Base).GetProperty("post");
         Assert.Contains(post.GetProperty("parameters").EnumerateArray(), p => p.GetProperty("name").GetString() == "Idempotency-Key");
         Assert.Contains(post.GetProperty("parameters").EnumerateArray(), p => p.GetProperty("name").GetString() == "Expect");

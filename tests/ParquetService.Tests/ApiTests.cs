@@ -50,6 +50,7 @@ public sealed class ApiTests
         Assert.Equal("/ca cert", settings.RootCertificate);
         Assert.Equal("a;b=1", settings.ApplicationName);
         Assert.Equal(7, settings.Timeout);
+        Assert.Equal(0, settings.CommandTimeout);
         Assert.Equal("secret", settings.Password);
         foreach (string option in new[] { "LogParameters=true", "unknown=secret", "sslmode=secret", "connect_timeout=secret" })
         {
@@ -126,7 +127,7 @@ public sealed class ApiTests
             Assert.Equal("application/problem+json", ctx.Response.ContentType);
             Assert.Equal(stream.Length, ctx.Response.ContentLength);
             Assert.Equal("close", ctx.Response.Headers.Connection.ToString());
-            Assert.Equal(status == 503 ? "5" : "", ctx.Response.Headers.RetryAfter.ToString());
+            Assert.Equal(status is 429 or 503 ? "5" : "", ctx.Response.Headers.RetryAfter.ToString());
             Assert.Equal(Command.Json(new
             {
                 type = $"https://parquet.example/problems/{code}",
