@@ -29,7 +29,9 @@ public abstract class ApiFixture(Services services) : IClassFixture<Services>, I
 
     protected static async Task<JsonElement> JsonAsync(HttpResponseMessage response, int status = 200)
     {
-        Assert.Equal(status, (int)response.StatusCode);
+        // On a wrong status, show the body: a problem's code says which check answered.
+        if ((int)response.StatusCode != status)
+            Assert.Fail($"Expected {status}, got {(int)response.StatusCode}: {await response.Content.ReadAsStringAsync(Token)}");
         Assert.Equal(status >= 400 ? "application/problem+json" : "application/json", response.Content.Headers.ContentType!.ToString());
         Assert.False(response.Headers.TransferEncodingChunked ?? false);
         var bytes = await response.Content.ReadAsByteArrayAsync(Token);

@@ -54,21 +54,47 @@ public sealed class LimitsTests(Services services) : ApiFixture(services)
     public async Task Slots()
     {
         await stack.SqlAsync("UPDATE clients SET submissions_per_minute=8 WHERE id=$1", owner);
-        var held = Enumerable.Range(0, 8).Select(_ => new TcpClient()).ToArray();
+        List<TcpClient> held = [];
         try
         {
-            foreach (var socket in held)
-            {
-                await SendHeadersAsync(socket, 8);
-                await ReadResponseAsync(socket, 100);
-            }
+            while (held.Count < 8) held.Add(await HoldSlotAsync());
             var balance = await BalanceAsync("submit");
             Assert.NotNull(balance);
             await FirstResponseAsync(503, "uploads_busy");
             await ProblemAsync(await PostAsync(), 503, "uploads_busy");
             Assert.Equal(balance, await BalanceAsync("submit"));
+            // Finish the held uploads instead of hanging up. The API frees a slot before it
+            // answers 202, but after a hang-up only once its S3 abort returns, which the next
+            // test could overtake.
+            foreach (var socket in held)
+            {
+                await socket.GetStream().WriteAsync("id\n1234\n"u8.ToArray(), Token);
+                await ReadResponseAsync(socket, 202);
+            }
         }
         finally { foreach (var socket in held) socket.Dispose(); }
+    }
+
+    // An upload an earlier test abandoned keeps its slot until its S3 abort returns, so retry briefly.
+    private async Task<TcpClient> HoldSlotAsync()
+    {
+        for (int attempt = 1; ; attempt++)
+        {
+            var socket = new TcpClient();
+            await SendHeadersAsync(socket, 8);
+            var head = new byte[12];
+            await socket.GetStream().ReadExactlyAsync(head, Token);
+            string status = System.Text.Encoding.ASCII.GetString(head);
+            if (status == "HTTP/1.1 100")
+            {
+                await socket.GetStream().ReadExactlyAsync(new byte[13], Token); // " Continue\r\n\r\n"
+                return socket;
+            }
+            socket.Dispose();
+            Assert.Equal("HTTP/1.1 503", status);
+            Assert.True(attempt < 50, "An upload slot stayed busy for 5 s.");
+            await Task.Delay(100, Token);
+        }
     }
 
     [Fact]
