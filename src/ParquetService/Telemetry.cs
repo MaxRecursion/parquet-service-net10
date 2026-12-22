@@ -45,7 +45,7 @@ internal sealed class Telemetry : IDisposable
         var resource = ResourceBuilder.CreateDefault().AddService(role,
             serviceInstanceId: Dns.GetHostName(), autoGenerateServiceInstanceId: false);
         var builder = Sdk.CreateTracerProviderBuilder().SetResourceBuilder(resource)
-            .AddSource(Name).SetSampler(new ParentBasedSampler(new AlwaysOnSampler()));
+            .AddSource(Name); // Default sampler: parent-based always-on, OTEL_TRACES_SAMPLER overrides.
         if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("OTEL_EXPORTER_OTLP_ENDPOINT")))
         {
             static void Http(OtlpExporterOptions options) => options.Protocol = OtlpExportProtocol.HttpProtobuf;

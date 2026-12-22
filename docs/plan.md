@@ -822,13 +822,6 @@ Anything I can't run goes under "Not verified", as before.
 
 ## Not verified
 
-- **Phase g local check.** The documentation pass could not independently
-  reproduce Claude's `make check`. The sandbox denied the Roslyn build
-  host's local socket bind during `dotnet format --verify-no-changes --no-restore`
-  (permission denied, exit 134). Make stopped before build and `make test`.
-  The separate unit run excluded `JsonReaderTests.LargeEnvelopeFitsInLimitedManagedHeap`.
-  Its 300 MiB input and decoded scratch files would risk the 4 GiB reserve
-  with only 4.3 GiB free.
 - **Phase g on amd64.** Hosted run 50990944592 built the image, passed the
   Trivy scan and converted a CSV through Traefik on linux/amd64. It also ran
   the integration suite, `make cluster` and `make cluster-down`. The kind
@@ -837,49 +830,16 @@ Anything I can't run goes under "Not verified", as before.
   sustained load were not tried; tests use local services and demo credentials.
   The kind job was not tried on a private repository's 2 vCPU / 7 GB runner.
   No paging contact point was configured or tested.
-- **Phase g local commands.** The documentation pass was offline and excluded
-  Docker, Compose, kind, image builds and Trivy. Earlier results above apply
-  only to the versions and runs described. The following commands and flows
-  were checked against source but were not run in this pass.
-  - **Setup and CI.** `make tools`, `make restore`, `make build`, the Trivy
-    action, `make integration` and `env -u COMPOSE -u DOTNET_ROOT scripts/integration.sh`.
-    The strengthened live OpenAPI assertions have no local phase g result.
-  - **README.** `make up`, `make down`, both Compose client variants and the
-    kind `kubectl exec` key creation. The CSV, XLSX and JSON curl submissions,
-    polling, result download, history pagination, docs and schema retrieval
-    were not exercised on either stack. This includes the `jq` pipelines.
-    The `compose run` examples for `admin create`, `list`, `rotate`, `revoke`,
-    `grant`, `ungrant`, `limits`, `objects`, `requeue` and both worker replay
-    forms were not run.
-  - **Runbook.** The status, history, health and OpenAPI curl queries,
-    `compose ps -a`, both `compose logs` commands, `pg_isready`,
-    `rabbitmq-diagnostics alarms`, `rabbitmqctl list_queues` and the three
-    `psql` queries were not run. Neither were the worker shell's
-    `parquet-service admin replay "$job"`, `echo "$?"`, `ls -l "$job"`,
-    `cat "$job/report.json"` and `exit`, or the host's list and requeue
-    operations.
-  - **Compose proofs.** No rerun of `scripts/proof_rabbit_loss.sh` with log
-    capture, `scripts/proof_large.sh` (including `make proof PROOF=large`
-    and `CSV_MIB=30 XLSX_ROWS=16000`) or `scripts/proof_kill_worker.sh`
-    (default and `CSV_MIB=96`).
-  - **Kind.** `make cluster`, the workflow's health, key creation, CSV POST
-    and status loop, `kubectl get pods`, `kubectl get hpa`, `make kind-proof`
-    with `PROOF=kill` (default and `CSV_MIB=128`), `term`, `slow`, `limits`
-    and `scale`, and `make cluster-down` were not run. The smaller demo
-    workload has no kind timing or live converter detection result.
-  - **Extension example.** The TSV registration, test body, SQL upgrade and
-    downgrade, new media type and end-to-end submission are proposed changes.
-    The existing test suite covers the current three formats.
-
-- Phase e had no independent adversarial review: the review agents stopped on a usage
-  limit. Claude reran `make check` (313 tests), `make integration` (61 + 10), proofs 3
-  (full size; API peak at most 144,093,184 bytes), 4, 5, 9 and telemetry, and the
-  347-case API differential (337 identical, 0 hard differences), and read the diff
-  against the Python telemetry code.
-  Claude then ran one scenario on the Python and .NET stacks (2026-12-22): requests,
-  rows, traces and stdout matched after normalising ids and times. .NET sent no metric
-  exemplars, unlike Python; setting the trace-based exemplar filter fixed that. The
-  other differences seen are those in §4.8.
+- **Documented commands not run.** On 2026-12-22 the README, runbook, usage
+  guide and demo commands passed on macOS arm64. Not run: the `docker compose`
+  variant (only the classic `docker-compose` client is installed), XLSX and JSON
+  uploads on kind, the Swagger page in a browser, `scripts/proof_large.sh` and
+  `scripts/proof_kill_worker.sh`, and the `term`, `slow` and `limits` kind proofs
+  since phase f. The TSV example in the format guide is a proposed change.
+- Phase e was reviewed after the fact by two read-only agents. One found
+  nothing; the other found that .NET ignored `OTEL_TRACES_SAMPLER`. Fixed and
+  checked live: `always_off` on the API exported no POST trace. Earlier, one
+  scenario run on both stacks matched in requests, rows, traces and stdout.
 - The production resource sizes were linted and rendered only. The kind proofs
   used local sizes on arm64. They did not measure memory peaks or output sizes.
   The S3 listing checks covered zero and one object, without forcing a second page.

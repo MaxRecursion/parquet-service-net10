@@ -2,7 +2,11 @@
 
 
 Submit one CSV, XLSX or JSON-wrapped CSV. The API accepts the upload, then a worker
-writes one Parquet file. See [architecture](docs/architecture.md), [decisions](docs/adr),
+writes one Parquet file.
+
+**New here? Start with [how to use it](docs/usage.md).**
+
+See [architecture](docs/architecture.md), [decisions](docs/adr),
 [operations](docs/runbook.md), [formats](docs/add-a-format.md),
 [measurements](docs/benchmarks.md) and the [demo](docs/demo.md).
 
