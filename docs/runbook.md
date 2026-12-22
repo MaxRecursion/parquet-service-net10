@@ -52,7 +52,7 @@ Rules are provisioned in deploy/compose/alerts.yaml. Configure a contact point f
 |---|---|
 | Oldest queued job over ten minutes | Run Database and Broker above. Compare due jobs with ready messages and consumers. Check worker health, disk and leases. Restore consumers and watch the oldest job advance. |
 | Failure ratio rising above 5% (15 min) | Failed conversions exceed 5% of non-retry outcomes and the previous 15-minute ratio. Run Database, then Status and logs. Group by error code before deciding whether to repair infrastructure or contact the producer. |
-| Dead letters present | Run Broker. Inspect conversions.dead count and worker logs for malformed deliveries or repeated connection losses. Check the authoritative job state before intervention. Never blindly republish the queue. |
+| Dead letters present | Run Broker. Inspect the conversions.dead count. Malformed deliveries are rejected without a log line, so inspect them in that queue; use worker logs for repeated connection losses. Check the authoritative job state before intervention. Never blindly republish the queue. |
 | Outbox stalled for over two minutes | Run Database, Broker and logs. Check due times, housekeeper connectivity, broker alarms and routes for missing confirms. Restore connectivity and watch unsent rows drain. Leave sent_at to the relay. |
 
 ## HTTP problems

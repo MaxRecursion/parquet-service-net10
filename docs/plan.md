@@ -129,7 +129,7 @@ nuget.org's vulnerability data (updated 2026-12-19) lists no advisory for any pi
      - `undefined` deliberately fails to decode text.
    - Kestrel keeps its 240 B/s minimum upload rate (uvicorn has none) and treats a slower upload as a disconnect. The slow-upload proof sends 8 KiB/s.
    - After rejecting a request whose body hasn't been read, Kestrel waits up to 5 s for the rest of the body before closing; uvicorn closes at once. The client gets the response first either way.
-   - Signal exits appear as 128+n (137 for SIGKILL). The README documents this for admin replay. The runbook follows in phase g.
+   - Signal exits appear as 128+n (137 for SIGKILL). The README documents this for admin replay. The [runbook](runbook.md) covers signal exits too.
    - On an unexpected admin error, both CLIs exit 1. The .NET CLI prints only the exception type name to avoid exposing parameters. Python prints a traceback (spec-api §13).
    - Only `admin requeue`, `admin replay` and `admin objects` require `S3_ENDPOINT`. Python required it for all admin commands when importing the configuration.
    - `admin list` always prints UTC (`+00:00`). Psycopg uses the session `TimeZone`. Output is identical with the shipped UTC Postgres.
@@ -658,7 +658,7 @@ Anything I can't run goes under "Not verified", as before.
     each yielded 511,999 rows and the 164,475,496-byte XLSX yielded 85,000.
     All succeeded on attempt 1. The maximum API peak was 141,844,480 bytes,
     below 300,000,000. See [benchmarks](benchmarks.md) for both scales and
-    Python's API peaks.
+    the repeat measurements.
   - **Manual Compose check.** `make up` and `admin create demo` passed with the
     standalone `docker-compose` client. A valid CSV succeeded and a broken CSV
     failed with `csv_field_count`, both on attempt 1. For trace
@@ -776,9 +776,100 @@ Anything I can't run goes under "Not verified", as before.
     the node and its volume. Docker's cluster label filter and `kind get clusters`
     were empty. The retained application image is `parquet-net10:local`.
 
-**Next** is phase g.
+- **Phase g: done** (2026-12-22). CI and documentation are implemented.
+  Hosted run 50990944592 on `6a8cdb7` (2026-12-22) passed check, integration,
+  image and kind, which is the §8 phase g check. There are 4,549 C# lines
+  under `src/` excluding SDK output.
+  - **CI.** Commit `6a8cdb7` kept check and integration, added cancellation
+    of superseded runs on the same ref, and added image and kind jobs. All
+    actions are pinned by SHA. The image job fails on fixable HIGH or
+    CRITICAL vulnerabilities in `parquet-net10:local`. The 60-minute kind
+    job uses the repository kubeconfig, masks the key, submits a CSV through
+    Traefik at `http://127.0.0.1:38080`, polls for success and always requests
+    teardown. The kill and term proofs now derive the expected rows from
+    `CSV_MIB`, retaining the 500 MiB default.
+  - **Documents.** The [README](../README.md) covers both stacks, all three
+    uploads, polling, limits and administration. The [runbook](runbook.md)
+    covers problems, conversion errors, alerts and private replay.
+    Added the [architecture](architecture.md), [format guide](add-a-format.md)
+    and [ten-minute demo](demo.md). Kept all eleven [decisions](adr/).
+    ADR 0005 explains why C# now performs normalisation. ADR 0010 uses the
+    port's source budget. The [benchmarks](benchmarks.md) retain only this
+    port's measurements and distinguish observed times from configured limits.
+  - **Document checks.** `RunbookTests` uses the pinned SDK's Roslyn assemblies
+    to find explicit and target-typed `ConversionError` constructions, including
+    conditional codes. It checks those rows, HTTP codes and statuses from
+    `Problems.Catalogue` and every rule title in `deploy/compose/alerts.yaml`.
+    `ApiTests.IntegrationGuide` also checks the total operation count, a single
+    security scheme per protected operation and nonempty success content.
+  - **First local pass.** On macOS arm64, `make tools`, locked `make restore`,
+    `make build` and `scripts/proof_rabbit_loss.sh` passed. Both proof jobs
+    succeeded on attempt 1. The SHA-256-verified Trivy 0.70.0 binary returned
+    zero for the arm64 image with the workflow's vulnerability filter.
+    No package override was needed. The classic builder failed to cross-build.
+    Buildx produced a linux/amd64 image. Disk space fell below 4 GiB during
+    the scan, so work stopped after cleanup. Claude fixed the two xUnit1051
+    diagnostics in the new tests and reported a passing `make check`
+    (315 tests) before pushing `6a8cdb7`.
+  - **Documentation pass.** Checked the commands and references against the
+    source, Makefile, workflow and manifests. Ran the demo's local source
+    excerpts, broker log check and phase f playback commands. Checked local
+    Markdown links and shell block syntax. The separate single-process
+    `dotnet build --no-restore -warnaserror -m:1 -p:UseSharedCompilation=false`
+    succeeded with zero warnings. The in-process xUnit runner passed all
+    314 selected tests, including both runbook checks. The proof runner
+    checks in `bash tests/proof_scripts.sh` passed with their test doubles.
 
 ## Not verified
+
+- **Phase g local check.** The documentation pass could not independently
+  reproduce Claude's `make check`. The sandbox denied the Roslyn build
+  host's local socket bind during `dotnet format --verify-no-changes --no-restore`
+  (permission denied, exit 134). Make stopped before build and `make test`.
+  The separate unit run excluded `JsonReaderTests.LargeEnvelopeFitsInLimitedManagedHeap`.
+  Its 300 MiB input and decoded scratch files would risk the 4 GiB reserve
+  with only 4.3 GiB free.
+- **Phase g on amd64.** Hosted run 50990944592 built the image, passed the
+  Trivy scan and converted a CSV through Traefik on linux/amd64. It also ran
+  the integration suite, `make cluster` and `make cluster-down`. The kind
+  proofs and the demo were not run there.
+- **Outside every proof.** Production S3, an external identity provider and
+  sustained load were not tried; tests use local services and demo credentials.
+  The kind job was not tried on a private repository's 2 vCPU / 7 GB runner.
+  No paging contact point was configured or tested.
+- **Phase g local commands.** The documentation pass was offline and excluded
+  Docker, Compose, kind, image builds and Trivy. Earlier results above apply
+  only to the versions and runs described. The following commands and flows
+  were checked against source but were not run in this pass.
+  - **Setup and CI.** `make tools`, `make restore`, `make build`, the Trivy
+    action, `make integration` and `env -u COMPOSE -u DOTNET_ROOT scripts/integration.sh`.
+    The strengthened live OpenAPI assertions have no local phase g result.
+  - **README.** `make up`, `make down`, both Compose client variants and the
+    kind `kubectl exec` key creation. The CSV, XLSX and JSON curl submissions,
+    polling, result download, history pagination, docs and schema retrieval
+    were not exercised on either stack. This includes the `jq` pipelines.
+    The `compose run` examples for `admin create`, `list`, `rotate`, `revoke`,
+    `grant`, `ungrant`, `limits`, `objects`, `requeue` and both worker replay
+    forms were not run.
+  - **Runbook.** The status, history, health and OpenAPI curl queries,
+    `compose ps -a`, both `compose logs` commands, `pg_isready`,
+    `rabbitmq-diagnostics alarms`, `rabbitmqctl list_queues` and the three
+    `psql` queries were not run. Neither were the worker shell's
+    `parquet-service admin replay "$job"`, `echo "$?"`, `ls -l "$job"`,
+    `cat "$job/report.json"` and `exit`, or the host's list and requeue
+    operations.
+  - **Compose proofs.** No rerun of `scripts/proof_rabbit_loss.sh` with log
+    capture, `scripts/proof_large.sh` (including `make proof PROOF=large`
+    and `CSV_MIB=30 XLSX_ROWS=16000`) or `scripts/proof_kill_worker.sh`
+    (default and `CSV_MIB=96`).
+  - **Kind.** `make cluster`, the workflow's health, key creation, CSV POST
+    and status loop, `kubectl get pods`, `kubectl get hpa`, `make kind-proof`
+    with `PROOF=kill` (default and `CSV_MIB=128`), `term`, `slow`, `limits`
+    and `scale`, and `make cluster-down` were not run. The smaller demo
+    workload has no kind timing or live converter detection result.
+  - **Extension example.** The TSV registration, test body, SQL upgrade and
+    downgrade, new media type and end-to-end submission are proposed changes.
+    The existing test suite covers the current three formats.
 
 - Phase e had no independent adversarial review: the review agents stopped on a usage
   limit. Claude reran `make check` (313 tests), `make integration` (61 + 10), proofs 3
@@ -791,8 +882,7 @@ Anything I can't run goes under "Not verified", as before.
   other differences seen are those in §4.8.
 - The production resource sizes were linted and rendered only. The kind proofs
   used local sizes on arm64. They did not measure memory peaks or output sizes.
-  The hosted kind job and linux/amd64 run remain for phase g. The S3 listing
-  checks covered zero and one object, without forcing a second page.
+  The S3 listing checks covered zero and one object, without forcing a second page.
 - Phase d exercised Expect directly against Kestrel. The four-way race used
   one API process. The two-process checks covered
   shared buckets, replay, capacity and independent slots. No lost commit reply
@@ -803,13 +893,14 @@ Anything I can't run goes under "Not verified", as before.
   not exercised to expiry. Live S3 timeouts and aged multipart and orphan cleanup
   were not tested in this pass. The UUID tests cover key parsing without aging objects.
 - The AMQP checks used plain loopback connections, with no broker TLS test.
-- Hosted Actions ran the check and integration jobs for phases b to d; they do not run the proofs.
+- Hosted Actions ran the check and integration jobs from phase b, and image and
+  kind from phase g; they do not run the proofs.
   The review checked connection option mapping and connected with `sslmode=disable`. It did
   not exercise a TLS-enabled database or certificate validation.
 
 - **Known XLSX limitation.** Bytewise CRC checks and XML scanning made Release about 2× slower than Python on worksheets padded with hundreds of MiB of whitespace in review. Ordinary workbooks were 2–4× faster.
-- Linux amd64, cross-architecture builds and hosted CI were not run. The native image check used
-  arm64 Colima. Only macOS arm64 had a real tool installation. The Linux arm64 failure path
+- The local native image check used arm64 Colima. Only macOS arm64 had a
+  real local tool installation. The Linux arm64 failure path
   was tested with simulated `uname` and an already installed SDK stub.
 - The sandbox denied the clock-rate query needed for RSS output from `/usr/bin/time -l`.
   Peak RSS comes from `os.wait4` on macOS and can undercount compressed memory. Timings are
