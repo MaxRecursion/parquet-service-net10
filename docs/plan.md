@@ -678,6 +678,10 @@ Anything I can't run goes under "Not verified", as before.
   (full size; API peak at most 144,093,184 bytes), 4, 5, 9 and telemetry, and the
   347-case API differential (337 identical, 0 hard differences), and read the diff
   against the Python telemetry code.
+  Claude then ran one scenario on the Python and .NET stacks (2026-12-22): requests,
+  rows, traces and stdout matched after normalising ids and times. .NET sent no metric
+  exemplars, unlike Python; setting the trace-based exemplar filter fixed that. The
+  other differences seen are those in §4.8.
 - Phase d exercised Expect directly against Kestrel. Gateway behaviour stays in
   phase f. The four-way race used one API process. The two-process checks covered
   shared buckets, replay, capacity and independent slots. No lost commit reply

@@ -50,7 +50,9 @@ internal sealed class Telemetry : IDisposable
         {
             static void Http(OtlpExporterOptions options) => options.Protocol = OtlpExportProtocol.HttpProtobuf;
             builder.AddOtlpExporter(Http);
+            // Python's default: a measurement inside a sampled span keeps its trace id as an exemplar.
             metrics = Sdk.CreateMeterProviderBuilder().SetResourceBuilder(resource).AddMeter(Name)
+                .SetExemplarFilter(ExemplarFilterType.TraceBased)
                 .AddOtlpExporter((options, reader) =>
                 {
                     Http(options);
