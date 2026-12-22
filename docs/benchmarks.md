@@ -67,4 +67,31 @@ checks did not measure throughput or memory.
 
 ## Kubernetes (kind)
 
-Deferred to phase f.
+On 2026-12-22, `make cluster` took 216.27 s on arm64 Colima with 6 CPUs and
+12 GiB. The single kind v0.33.0 node ran Kubernetes v1.36.4. The local Helm
+values give each worker 750m CPU and 1 GiB of memory. These runs used the
+.NET 10 image and Traefik v3.8.3 at `http://127.0.0.1:38080`. Memory peaks
+and output sizes were not measured on kind.
+
+Run `make cluster`, then `make kind-proof PROOF=<case>` for each case. Start
+each run with one Running worker, none terminating and no QUEUED or RUNNING
+jobs. Finish with `make cluster-down`. Deletion times below include the wait
+for success and the S3 listing. The slow upload time ends at the HTTP response.
+
+| Proof | Case | Observed result |
+| --- | --- | --- |
+| 4 | `kill` | Force-deleted the worker during conversion of a 500 MiB CSV. Attempt 2 succeeded with 511,999 rows. Only `attempt-2.parquet` existed 141.8 s after deletion. |
+| SIGTERM | `term` | Deleted the worker normally with the converter active on the same workload. Attempt 1 succeeded with 511,999 rows. Only `attempt-1.parquet` existed 11.2 s after deletion. |
+| 6 | `slow` | Sent 786,435 bytes at about 8 KiB/s. HTTP 202 arrived after 96.2 s. Attempt 1 succeeded with 393,216 rows. |
+| 7 | `limits` | With `Expect: 100-continue` and no body sent, the first responses were 413 for 734,003,201 declared bytes and 429 for 1,024 bytes after using the one submission per minute. Neither was preceded by 100. Traefik waits only one second, so early rejection is best effort. |
+
+Proof 10 (`scale`) submitted ten 25,165,910-byte CSV files concurrently. All
+ten requests returned 202 with distinct Locations. Every job succeeded on
+attempt 1 with 262,144 rows. KEDA 2.21.2 counts unacknowledged messages.
+The HPA stabilizes scale-down for 75 s and removes at most one pod per 60 s.
+The runner sampled ready workers every three seconds, so these times show
+when it first observed each count.
+
+| Elapsed (s) | 0.0 | 18.4 | 107.7 | 166.3 | 227.9 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ready workers | 1 | 4 | 3 | 2 | 1 |

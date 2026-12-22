@@ -96,6 +96,9 @@ nuget.org's vulnerability data (updated 2026-12-19) lists no advisory for any pi
    - The worker still runs the converter as a child process (`parquet-service convert …`). That keeps DuckDB's native memory out of the worker and lets a timeout kill it. `jobs.command` stores that command.
    - `healthcheck` replaces Compose's `python -c urllib…` probe.
    - `admin objects PREFIX` replaces the Python one-liners the kind proofs ran inside the pod.
+     Use the S3 paginator to check every page for extra results. Print one key per line
+     so spaces in keys are preserved. An empty listing prints nothing and exits 0.
+     The command needs no database connection. Keep the Python usage line for argument errors.
 3. **Code size.** I estimate about **5,000 lines of C#** in `src/`, against the brief's 2,500 aim (Python is at 2,723). Most of the growth is the hand-written CSV, JSON and XLSX readers and the Python compatibility pieces: the codec-name table, Python-style float text, `repr` quoting and casefolding. I will report the real number.
 4. **Five Python bugs fixed.** Each has a test and a recorded reason.
    - Non-text codecs (`encoding=base64`, `rot13`, `hex` …) pass validation today and then crash the converter; they become `invalid_option`.
@@ -128,7 +131,7 @@ nuget.org's vulnerability data (updated 2026-12-19) lists no advisory for any pi
    - After rejecting a request whose body hasn't been read, Kestrel waits up to 5 s for the rest of the body before closing; uvicorn closes at once. The client gets the response first either way.
    - Signal exits appear as 128+n (137 for SIGKILL). The README documents this for admin replay. The runbook follows in phase g.
    - On an unexpected admin error, both CLIs exit 1. The .NET CLI prints only the exception type name to avoid exposing parameters. Python prints a traceback (spec-api §13).
-   - Only `admin requeue` and `admin replay` require `S3_ENDPOINT`. Python required it for all admin commands when importing the configuration.
+   - Only `admin requeue`, `admin replay` and `admin objects` require `S3_ENDPOINT`. Python required it for all admin commands when importing the configuration.
    - `admin list` always prints UTC (`+00:00`). Psycopg uses the session `TimeZone`. Output is identical with the shipped UTC Postgres.
    - RabbitMQ.Client's confirm tracking adds an `x-dotnet-pub-seq-no` header to each message. The app ignores it, and a message still means only "look at this job". The relay injects its publish span itself because RabbitMQ.Client only injects when its publisher source has listeners.
    - **Broker restart (FS-3, FS-7, C7).** RabbitMQ.Client waits for the delivery handler to return.
@@ -197,6 +200,23 @@ nuget.org's vulnerability data (updated 2026-12-19) lists no advisory for any pi
    - Finish duration and failure count are recorded before commit like Python, so a
      later rollback does not retract them. The passive probes remain independent per
      §4.4 so one failed probe cannot suppress the other's result.
+
+9. **Kubernetes and kind proofs.**
+   - Use cluster `parquet-net10`, context `kind-parquet-net10` and loopback port 38080
+     to avoid Python's cluster and port 18080. The Compose guard checks this cluster's
+     label. The chart uses `parquet-net10:0.1.0` or `parquet-net10:local` so a build
+     cannot replace the Python image. Use the full path to kind for teardown because
+     macOS make 3.81 can bypass the exported PATH for a simple recipe.
+   - Verify SHA-256 before applying the Gateway API CRDs or installing either chart.
+     Pinned URLs alone cannot detect changed downloads. Remove the temporary downloads
+     on exit to keep tool state local and avoid stale files on retries.
+   - The migration hook needs only `DATABASE_URL`. The .NET migrator has no Alembic
+     configuration import requiring `S3_ENDPOINT`. The demo URL follows §4.5.
+   - Use a BCL-only .NET 10 file-based app and the §4.2 command because neither
+     the host nor the pods need Python. Match the first two converter arguments
+     in `/proc` with the Compose proof's shell probe. Generate fresh CSVs and remove
+     them with the file-based builds on exit to isolate runs and reclaim disk space.
+     The worker already handles a delivery racing consumer cancellation (§4.7).
 
 ## 5. Risks
 
@@ -669,7 +689,94 @@ Anything I can't run goes under "Not verified", as before.
     `"health":"ok","lastEvaluation":"2026-12-21T02:17:00Z","state":"inactive"`.
     `docker-compose -p parquet-net10 down -v` removed the stack and volumes.
 
-**Next** is phase f.
+- **Phase f: done** (2026-12-22). Ported the single-node kind setup, demo backing
+  services, Helm chart and five gateway proofs. There are 4,549 C# lines under
+  `src/` excluding SDK output. See §§4.2, 4.5 and 4.9 for the CLI, deployment
+  and proof differences. The worker's existing cancellation guard and 1190 s
+  shutdown timeout fit the chart's 1200 s grace. The API keeps its HTTP readiness
+  probe so checks do not start another runtime in the pod. NetworkPolicies deny
+  traffic by default. Only Traefik can reach the two API replicas on 8000.
+  - **Local checks.** `make tools`, locked `make restore`, `make check` and
+    `bash -n scripts/cluster.sh` passed on macOS arm64. Formatting was clean,
+    the build had zero warnings and all 313 unit tests and proof runner checks
+    passed. `make integration` passed the migration round trip, 62 tests before
+    starting consumers and 10 worker and broker tests. The admin cases verified
+    exact stdout for a finished conversion, empty output and exit 0 for an unused
+    prefix, and the existing usage line and exit 1 for missing or extra arguments.
+  - **Chart comparison.** With both `values.yaml` and `values-local.yaml`,
+    Helm 4.3.3 lint reported `0 chart(s) failed` and template succeeded. Both
+    renders differed from Python only in four image references and removal of
+    the Alembic comment and migration hook's `S3_ENDPOINT`. The only local manifest
+    changes were the host port and removal of `+psycopg` from the database URL.
+  - **Cluster.** On arm64 Colima with no existing cluster, `make cluster` took
+    216.27 s. Both install and upgrade completed the migration Job. Helm history
+    showed revision 2 deployed. All four backing and four application pods were
+    Ready with zero restarts. In the KEDA namespace, `kubectl describe` showed
+    one operator restart, last state Terminated, reason Completed, exit 0.
+    Its previous log reported a planned exit after refreshing certificate secrets.
+    The Compose guard refused to start with the cluster up. An unknown proof
+    (`bogus`) exited 2 from make and left no proof directory.
+  - **Kind proofs.** Each ran once with one Running worker, none terminating
+    and zero QUEUED or RUNNING jobs at the start. All five exited 0 and removed
+    their temporary directories. No application or backing pod restarted or
+    was OOM-killed. Proof 4 and SIGTERM each produced 511,999 rows and only the
+    successful attempt's Parquet object. Proof 6 passed with Kestrel's minimum
+    rate unchanged. Proof 10 returned ten distinct Locations and scaled down
+    one worker at a time. Proof 7 observed both final responses before 100.
+    See [benchmarks](benchmarks.md#kubernetes-kind) for inputs and timing boundaries.
+
+    <details>
+    <summary>Proof output and total time per make invocation</summary>
+
+    ```text
+    kill (156.12 s)
+    converter active pod/worker-794c97bc46-f7flv
+    pod "worker-794c97bc46-f7flv" force deleted from parquet namespace
+    01a29c49-21ce-70ec-b8ab-91cf57a20655 SUCCEEDED 2 None
+    one result 141.8 s after deletion
+
+    slow (100.74 s)
+    202 96.2 seconds
+    01a29c4b-7606-759f-aa3e-a1fd57522fe6 SUCCEEDED 1 None
+
+    scale (230.13 s)
+    0.0 s ready 1
+    18.4 s ready 4
+    107.7 s ready 3
+    166.3 s ready 2
+    227.9 s ready 1
+    01a29c4d-004c-739a-91f6-86a9eba9b9b3 SUCCEEDED 1 None
+    01a29c4d-00b6-7514-8113-99194c848b69 SUCCEEDED 1 None
+    01a29c4d-004c-739a-91f6-86a8c1c9c940 SUCCEEDED 1 None
+    01a29c4d-0011-77c9-a5fd-8bc6b8eb7abc SUCCEEDED 1 None
+    01a29c4d-004c-739a-91f6-86aaa6a0aec2 SUCCEEDED 1 None
+    01a29c4d-0017-73f7-8ad0-9c2916f8bdf1 SUCCEEDED 1 None
+    01a29c4d-000a-7161-b2e1-4ff3d29c311d SUCCEEDED 1 None
+    01a29c4d-00b6-7514-8113-9918e05187b2 SUCCEEDED 1 None
+    01a29c4d-0062-71b4-867c-74b72950c3bf SUCCEEDED 1 None
+    01a29c4d-0006-7049-acd2-c4242712c8c7 SUCCEEDED 1 None
+
+    term (22.781 s)
+    converter active pod/worker-794c97bc46-kjg9s
+    pod "worker-794c97bc46-kjg9s" deleted from parquet namespace
+    01a29c50-93f9-703e-bdb9-72d1258da189 SUCCEEDED 1 None
+    one result 11.2 s after deletion
+
+    limits (2.567 s)
+    734003201 HTTP/1.1 413 Request Entity Too Large
+    1024 HTTP/1.1 429 Too Many Requests
+    ```
+
+    </details>
+
+  - **Smoke and isolation.** Through Traefik, health returned `"ok"`. The smoke
+    client's two-line CSV went from QUEUED to SUCCEEDED on poll 2. The API's
+    TCP connection to RabbitMQ timed out with exit 124. SeaweedFS to API timed
+    out and anonymous bucket listing returned 403. `make cluster-down` removed
+    the node and its volume. Docker's cluster label filter and `kind get clusters`
+    were empty. The retained application image is `parquet-net10:local`.
+
+**Next** is phase g.
 
 ## Not verified
 
@@ -682,8 +789,12 @@ Anything I can't run goes under "Not verified", as before.
   rows, traces and stdout matched after normalising ids and times. .NET sent no metric
   exemplars, unlike Python; setting the trace-based exemplar filter fixed that. The
   other differences seen are those in §4.8.
-- Phase d exercised Expect directly against Kestrel. Gateway behaviour stays in
-  phase f. The four-way race used one API process. The two-process checks covered
+- The production resource sizes were linted and rendered only. The kind proofs
+  used local sizes on arm64. They did not measure memory peaks or output sizes.
+  The hosted kind job and linux/amd64 run remain for phase g. The S3 listing
+  checks covered zero and one object, without forcing a second page.
+- Phase d exercised Expect directly against Kestrel. The four-way race used
+  one API process. The two-process checks covered
   shared buckets, replay, capacity and independent slots. No lost commit reply
   or storage delete failure was injected.
 - The four Grafana rules loaded and evaluated successfully. They were never

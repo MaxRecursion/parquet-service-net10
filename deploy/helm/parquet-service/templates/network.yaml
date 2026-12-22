@@ -1,0 +1,47 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: default-deny}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: gateway}
+spec:
+  podSelector:
+    matchLabels: {app: api}
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels: {kubernetes.io/metadata.name: {{ .Values.gateway.namespace }}}
+      podSelector:
+        matchLabels: {app.kubernetes.io/name: traefik}
+    ports: [{port: 8000}]
+{{ range $role := list "migrate" "api" "worker" "housekeeper" }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: {{ $role }}}
+spec:
+  podSelector:
+    matchLabels: {app: {{ $role }}}
+  policyTypes: [Egress]
+  egress:
+  - to:
+    - namespaceSelector:
+        matchLabels: {kubernetes.io/metadata.name: kube-system}
+      podSelector:
+        matchLabels: {k8s-app: kube-dns}
+    ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
+  {{- range $app, $port := dict "postgres" 5432 "seaweedfs" 8333 "rabbitmq" 5672 "otel-lgtm" 4318 }}
+  {{- if or (eq $app "postgres") (and (ne $role "migrate") (or (ne $role "api") (ne $app "rabbitmq"))) }}
+  - to:
+    - namespaceSelector:
+        matchLabels: {kubernetes.io/metadata.name: {{ $.Values.backingNamespace }}}
+      podSelector:
+        matchLabels: {app: {{ $app }}}
+    ports: [{port: {{ $port }}}]
+  {{- end }}
+  {{- end }}
+{{ end }}

@@ -25,9 +25,20 @@ public sealed class AdminTests(Services services) : ApiFixture(services)
         Assert.Equal(error.Length == 0 ? "" : error + "\n", await stderr);
         Assert.Equal(error.Length == 0 ? exit : 1, child.ExitCode);
         string output = await stdout;
+        if (args is ["objects", _] && error.Length == 0) return output;
         if (error.Length > 0 || args[0] is not ("create" or "rotate" or "list")) Assert.True(output.Length == 0);
         return output.TrimEnd('\n');
     }
+
+    internal static async Task CheckResultAsync(Guid id)
+    {
+        string prefix = $"results/{id}/";
+        Assert.Equal($"{prefix}attempt-1.parquet\n", await AdminAsync(["objects", prefix]));
+    }
+
+    [Fact]
+    public async Task ObjectsUnusedPrefix() =>
+        Assert.Empty(await AdminAsync(["objects", $"results/{Guid.NewGuid()}/"]));
 
     private void UseKey(string key)
     {
@@ -70,7 +81,10 @@ public sealed class AdminTests(Services services) : ApiFixture(services)
     [Fact]
     public async Task ArgumentErrors()
     {
-        await AdminAsync([], "Use create CLIENT, rotate CLIENT, revoke KEY_ID, list, grant/ungrant READER OWNER, limits CLIENT SUBMIT READ MAX, requeue JOB or replay JOB.");
+        const string usage = "Use create CLIENT, rotate CLIENT, revoke KEY_ID, list, grant/ungrant READER OWNER, limits CLIENT SUBMIT READ MAX, requeue JOB or replay JOB.";
+        await AdminAsync([], usage);
+        await AdminAsync(["objects"], usage);
+        await AdminAsync(["objects", "prefix", "extra"], usage);
         await AdminAsync(["rotate", "absent"], "Unknown client.");
         await AdminAsync(["limits", "absent", "1", "1", "1"], "Unknown client.");
         foreach (string value in new[] { "0", "2147483648", "+1", "1_0" })

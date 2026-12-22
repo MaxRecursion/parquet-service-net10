@@ -1,0 +1,29 @@
+apiVersion: keda.sh/v1alpha1
+kind: TriggerAuthentication
+metadata: {name: rabbitmq}
+spec:
+  secretTargetRef:
+  - {parameter: host, name: {{ .Values.secret }}, key: management}
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata: {name: worker}
+spec:
+  scaleTargetRef: {name: worker}
+  minReplicaCount: 1
+  maxReplicaCount: 4
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleDown:
+          stabilizationWindowSeconds: 75
+          policies: [{type: Pods, value: 1, periodSeconds: 60}]
+  triggers:
+  - type: rabbitmq
+    authenticationRef: {name: rabbitmq}
+    metadata:
+      protocol: http
+      queueName: conversions
+      mode: QueueLength
+      value: "1"
+      vhostName: /

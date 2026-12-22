@@ -36,6 +36,7 @@ build:
 COMPOSE = $(shell if docker compose version >/dev/null 2>&1; then echo docker compose; else echo docker-compose; fi)
 
 .PHONY: integration up down
+up integration proof: require-no-cluster
 integration: build
 	COMPOSE="$(COMPOSE)" bash scripts/integration.sh
 up: build
@@ -46,3 +47,34 @@ down:
 .PHONY: proof
 proof: build
 	COMPOSE="$(COMPOSE)" bash scripts/integration.sh "$(PROOF)"
+
+export PATH := $(CURDIR)/.tools/bin:$(PATH)
+export KUBECONFIG := $(CURDIR)/.tools/kubeconfig
+export KUBECACHEDIR := $(CURDIR)/.tools/kube-cache
+export HELM_CACHE_HOME := $(CURDIR)/.tools/helm/cache
+export HELM_CONFIG_HOME := $(CURDIR)/.tools/helm/config
+export HELM_DATA_HOME := $(CURDIR)/.tools/helm/data
+
+.PHONY: cluster cluster-down
+cluster: down
+	bash scripts/cluster.sh
+cluster-down:
+	$(CURDIR)/.tools/bin/kind delete cluster --name parquet-net10
+
+.PHONY: kind-proof
+kind-proof:
+	@set -e; \
+	dir=$$(mktemp -d "$$TMPDIR/parquet-net10-kind-proof.XXXXXX"); \
+	trap 'find "$$dir" -depth -delete' EXIT; \
+	export PROOF_DATA="$$dir" HOME="$$dir" CFFIXED_USER_HOME="$$dir" XDG_DATA_HOME="$$dir/.local/share"; \
+	mkdir -p "$$dir/Library/Application Support" "$$XDG_DATA_HOME"; \
+	case "$(PROOF)" in kill|term) \
+		CSV_MIB=500 $(DOTNET) run --no-cache -p:UseSharedCompilation=false --file scripts/gen_data.cs -- kill_worker ;; \
+	esac; \
+	$(DOTNET) run --no-cache -p:UseSharedCompilation=false --file scripts/proof_kind.cs -- "$(PROOF)"
+
+.PHONY: require-no-cluster
+require-no-cluster:
+	@if docker ps -q --filter label=io.x-k8s.kind.cluster=parquet-net10 | grep -q .; then \
+		echo "Run make cluster-down before starting Compose." >&2; exit 1; \
+	fi

@@ -1,0 +1,4 @@
+image: parquet-net10:local
+api: {cpu: 350m, memory: 384Mi}
+worker: {cpu: 750m, memory: 1Gi}
+housekeeper: {cpu: 150m, memory: 256Mi}

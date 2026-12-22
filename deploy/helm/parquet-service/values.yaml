@@ -1,0 +1,9 @@
+# Install in a dedicated namespace. Provision the credentials Secret before install.
+image: parquet-net10:0.1.0
+secret: parquet
+backingNamespace: backing
+gateway: {namespace: traefik, name: edge}
+bucket: conversions
+api: {cpu: 500m, memory: 512Mi}
+worker: {cpu: "2", memory: 4Gi}
+housekeeper: {cpu: 250m, memory: 512Mi}

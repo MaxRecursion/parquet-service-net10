@@ -1,0 +1,36 @@
+# DEMO ONLY
+apiVersion: v1
+kind: Service
+metadata: {name: otel-lgtm}
+spec:
+  selector: {app: otel-lgtm}
+  ports:
+  - {name: tcp-4318, port: 4318}
+  - {name: tcp-3000, port: 3000}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: otel-lgtm}
+spec:
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: otel-lgtm}
+  template:
+    metadata:
+      labels: {app: otel-lgtm}
+    spec:
+      hostname: otel-lgtm
+      containers:
+      - name: otel-lgtm
+        image: grafana/otel-lgtm:0.44.0@sha256:9fe7517699e00adb1573b52f5c6217813b1360090629e1f115e2d9f5721a53a2
+        env: [{name: GF_AUTH_ANONYMOUS_ORG_ROLE, value: Viewer}]
+        resources: {limits: {memory: 2Gi}}
+        readinessProbe:
+          tcpSocket: {port: 3000}
+          periodSeconds: 3
+        volumeMounts:
+        - {name: config, mountPath: /otel-lgtm/grafana/conf/provisioning/dashboards/custom.yaml, subPath: custom.yaml}
+        - {name: config, mountPath: /otel-lgtm/grafana/conf/provisioning/dashboards/custom/parquet.json, subPath: parquet.json}
+        - {name: config, mountPath: /otel-lgtm/grafana/conf/provisioning/alerting/parquet.yaml, subPath: alerts.yaml}
+      volumes:
+      - {name: config, configMap: {name: otel-lgtm}}

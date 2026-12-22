@@ -21,6 +21,16 @@ internal static class Admin
 
     internal static async Task<int> RunAsync(string[] args)
     {
+        if (args is ["objects", ..])
+        {
+            if (args.Length != 2) return Fail(Usage);
+            using var s3 = Storage.Open(Db.Required("S3_ENDPOINT"));
+            string bucket = Environment.GetEnvironmentVariable("S3_BUCKET") ?? "conversions";
+            var objects = s3.Paginators.ListObjectsV2(new() { BucketName = bucket, Prefix = args[1] });
+            await foreach (var obj in objects.S3Objects) Console.WriteLine(obj.Key);
+            return 0;
+        }
+
         await using var db = Db.Open();
         await using var conn = await db.OpenConnectionAsync();
         await using var tx = await conn.BeginTransactionAsync();

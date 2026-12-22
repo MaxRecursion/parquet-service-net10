@@ -1,0 +1,43 @@
+# DEMO ONLY
+apiVersion: v1
+kind: Service
+metadata: {name: seaweedfs}
+spec:
+  selector: {app: seaweedfs}
+  ports:
+  - {name: tcp-8333, port: 8333}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: seaweedfs}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 8Gi}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: seaweedfs}
+spec:
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: seaweedfs}
+  template:
+    metadata:
+      labels: {app: seaweedfs}
+    spec:
+      hostname: seaweedfs
+      containers:
+      - name: seaweedfs
+        image: chrislusf/seaweedfs:4.58@sha256:f26673b1a6c7545d8b68f70513ebe07b71d2c5d1173357039e5b679bcb5ea168
+        envFrom: [{secretRef: {name: storage}}]
+        args: [mini, -dir=/data, -ip=seaweedfs, -master.telemetry=false, -webdav=false,
+               -admin.ui=false, -mq.broker=false, -s3.iam=false, -vector=false,
+               -s3.port.iceberg=0, -s3.port.lance=0]
+        resources: {limits: {memory: 1Gi}}
+        readinessProbe:
+          tcpSocket: {port: 8333}
+          periodSeconds: 3
+        volumeMounts:
+        - {name: data, mountPath: /data}
+      volumes:
+      - {name: data, persistentVolumeClaim: {claimName: seaweedfs}}

@@ -1,0 +1,80 @@
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: parquet}
+data:
+  S3_BUCKET: {{ .Values.bucket | quote }}
+  S3_ENDPOINT: http://seaweedfs.{{ .Values.backingNamespace }}:8333
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-lgtm.{{ .Values.backingNamespace }}:4318
+{{ range $role := list "api" "housekeeper" "worker" "migrate" }}
+{{- $migration := eq $role "migrate" }}
+---
+{{ if $migration }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: migrate
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 2
+{{ else }}
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: {{ $role }}}
+spec:
+  {{- if ne $role "worker" }}
+  replicas: {{ ternary 2 1 (eq $role "api") }}
+  {{- end }}
+  selector:
+    matchLabels: {app: {{ $role }}}
+{{ end }}
+  template:
+    metadata:
+      labels: {app: {{ $role }}}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      {{- if $migration }}
+      restartPolicy: Never
+      {{- else if eq $role "worker" }}
+      terminationGracePeriodSeconds: 1200
+      {{- end }}
+      containers:
+      - name: {{ $role }}
+        image: {{ $.Values.image | quote }}
+        args: [{{ $role }}]
+        securityContext:
+          readOnlyRootFilesystem: true
+          allowPrivilegeEscalation: false
+          capabilities: {drop: [ALL]}
+        {{- if eq $role "api" }}
+        readinessProbe:
+          httpGet: {path: /healthz, port: 8000}
+          periodSeconds: 3
+        {{- end }}
+        {{- if not $migration }}
+        resources:
+          requests: {{ index $.Values $role | toJson }}
+          limits: {{ index $.Values $role | toJson }}
+        envFrom: [{configMapRef: {name: parquet}}]
+        {{- end }}
+        env:
+        {{- range $key := list "DATABASE_URL" "AWS_ACCESS_KEY_ID" "AWS_SECRET_ACCESS_KEY" "AMQP_URL" }}
+        {{- if or (eq $key "DATABASE_URL") (and (not $migration) (or (ne $key "AMQP_URL") (ne $role "api"))) }}
+        - name: {{ $key }}
+          valueFrom:
+            secretKeyRef: {name: {{ $.Values.secret }}, key: {{ $key }}}
+        {{- end }}
+        {{- end }}
+        volumeMounts:
+        - {name: scratch, mountPath: /scratch}
+        - {name: tmp, mountPath: /tmp}
+      volumes:
+      - {name: scratch, emptyDir: {}}
+      - {name: tmp, emptyDir: {}}
+{{ end }}

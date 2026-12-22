@@ -1,0 +1,43 @@
+# DEMO ONLY
+apiVersion: v1
+kind: Service
+metadata: {name: rabbitmq}
+spec:
+  selector: {app: rabbitmq}
+  ports:
+  - {name: tcp-5672, port: 5672}
+  - {name: tcp-15672, port: 15672}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: rabbitmq}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 8Gi}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: rabbitmq}
+spec:
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: rabbitmq}
+  template:
+    metadata:
+      labels: {app: rabbitmq}
+    spec:
+      hostname: rabbitmq
+      containers:
+      - name: rabbitmq
+        image: rabbitmq:4.4.2-management@sha256:55a4d0c7057da93a9888eaba861745a673c863b6fd161e2bb01f0de4802c1df5
+        envFrom: [{secretRef: {name: mq}}]
+        resources: {limits: {memory: 768Mi}}
+        readinessProbe:
+          tcpSocket: {port: 15672}
+          periodSeconds: 3
+        volumeMounts:
+        - {name: data, mountPath: /var/lib/rabbitmq}
+        - {name: config, mountPath: /etc/rabbitmq/rabbitmq.conf, subPath: rabbitmq.conf}
+      volumes:
+      - {name: data, persistentVolumeClaim: {claimName: rabbitmq}}
+      - {name: config, configMap: {name: rabbitmq}}

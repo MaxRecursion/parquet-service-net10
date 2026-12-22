@@ -38,6 +38,7 @@ public sealed partial class FailureTests(Services stack) : IClassFixture<Service
         Assert.Equal("SUCCEEDED", job.GetProperty("state").GetString());
         Assert.Equal(1, job.GetProperty("attempt").GetInt32());
         Assert.Equal(1L, job.GetProperty("rows").GetInt64());
+        await AdminTests.CheckResultAsync(id);
         await using var stream = await api.GetStreamAsync(job.GetProperty("links").GetProperty("result").GetString(), Token);
         var digest = await SHA256.HashDataAsync(stream, Token);
         Assert.Equal(job.GetProperty("output_sha256").GetString(), System.Convert.ToHexStringLower(digest));
