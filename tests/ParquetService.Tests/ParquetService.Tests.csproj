@@ -7,6 +7,13 @@
     <PackageReference Include="xunit.v3" />
     <Using Include="Xunit" />
     <Using Include="ParquetService.Convert" />
+    <!-- Use the pinned SDK's C# parser to cover target-typed new expressions too. -->
+    <Reference Include="Microsoft.CodeAnalysis" HintPath="$(MSBuildToolsPath)/Roslyn/bincore/Microsoft.CodeAnalysis.dll" />
+    <Reference Include="Microsoft.CodeAnalysis.CSharp" HintPath="$(MSBuildToolsPath)/Roslyn/bincore/Microsoft.CodeAnalysis.CSharp.dll" />
+    <EmbeddedResource Include="../../docs/runbook.md" LogicalName="runbook.md" />
+    <EmbeddedResource Include="../../deploy/compose/alerts.yaml" LogicalName="alerts.yaml" />
+    <EmbeddedResource Include="../../src/**/*.cs" Exclude="../../src/**/obj/**;../../src/**/bin/**"
+                      LogicalName="src/%(RecursiveDir)%(Filename)%(Extension)" />
     <EmbeddedResource Include="codec-golden.tsv.gz" />
     <None Update="*.tsv;*.xlsx" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>

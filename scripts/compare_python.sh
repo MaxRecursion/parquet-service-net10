@@ -8,7 +8,7 @@ export PYTHONDONTWRITEBYTECODE=1 DOTNET_ROOT="$PWD/.tools/dotnet"
 if [[ ${1:-} == --container ]]; then
   image=parquet-net10:local
   docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Size}} bytes {{.Config.User}} {{.Config.Entrypoint}}' "$image"
-  docker run --rm --name parquet-net10-scratch --entrypoint sh "$image" -ec 'stat -c "%u:%g %a" /scratch; test -w /scratch && test "$(id -u):$(id -g)" = "10001:10001" && test "$ASPNETCORE_HTTP_PORTS" = "8000"'
+  docker run --rm --name parquet-net10-scratch --entrypoint sh "$image" -ec 'stat -c "%u:%g %a" /scratch; test -w /scratch && test "$(id -u):$(id -g)" = "10001:10001" && test -z "$ASPNETCORE_HTTP_PORTS"'
   mkdir -p .work
   work=$(mktemp -d "$PWD/.work/container.XXXXXX")
   export TMPDIR="$work"
@@ -53,7 +53,7 @@ PY
     -v "$PWD/tests/ParquetService.Tests/bin/Debug/net10.0:/tests:ro" "$image" -ec '
       cd /scratch
       cp /tests/*.dll /tests/*.json /tests/*.tsv /tests/*.xlsx .
-      cp /app/* .
+      cp -R /app/. .
       printf "a\n1\n" > threads.csv
       ./parquet-service convert --input threads.csv --format csv --threads 99999999999 \
         --report threads.json --output threads.parquet

@@ -1,7 +1,10 @@
 name: CI
-on: [push, pull_request]
+"on": [push, pull_request]
 permissions:
   contents: read
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   check:
@@ -25,3 +28,52 @@ jobs:
       - run: make build
       # Exercise the standalone entry point without Make's exported variables.
       - run: env -u COMPOSE -u DOTNET_ROOT scripts/integration.sh
+
+  image:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: make build
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: parquet-net10:local
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+
+  kind:
+    # The kind CI job needs a public repository's 4 vCPU / 16 GB runner or a larger runner.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      KUBECONFIG: ${{ github.workspace }}/.tools/kubeconfig
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: make tools
+      - run: make restore
+      - run: make cluster
+      - name: Convert CSV through Traefik
+        run: |
+          base=http://127.0.0.1:38080
+          curl -fsS --retry 30 --retry-all-errors --retry-delay 2 "$base/healthz"
+          key=$(.tools/bin/kubectl -n parquet exec deploy/api -- parquet-service admin create smoke)
+          echo "::add-mask::$key"
+          url="$base/v1/conversions"
+          job=$(printf 'id\n1\n' | curl -fsS -H "X-API-Key: $key" -H 'Content-Type: text/csv' --data-binary @- "$url" | jq -er .id)
+          for i in {1..90}; do
+            state=$(curl -fsS --max-time 10 -H "X-API-Key: $key" "$url/$job" | jq -er .state)
+            echo "$job $state"
+            case "$state" in
+              SUCCEEDED) exit 0 ;;
+              QUEUED|RUNNING) sleep 2 ;;
+              *) exit 1 ;;
+            esac
+          done
+          exit 1
+      - if: always()
+        run: make cluster-down

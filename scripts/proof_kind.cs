@@ -117,7 +117,8 @@ async Task InterruptAsync(bool force)
         : Kube("delete", pod, "--wait=false"));
     int attempt = force ? 2 : 1;
     var job = await WaitAsync(url, attempt);
-    if (job.GetProperty("rows").GetInt32() != 511999) throw new InvalidDataException("Wrong row count.");
+    int mib = int.Parse(Environment.GetEnvironmentVariable("CSV_MIB")!, CultureInfo.InvariantCulture);
+    if (job.GetProperty("rows").GetInt32() != mib * 1024 - 1) throw new InvalidDataException("Wrong row count.");
     string prefix = $"results/{job.GetProperty("id").GetGuid()}/";
     if (Admin("objects", prefix) != $"{prefix}attempt-{attempt}.parquet")
         throw new InvalidDataException("Expected only the successful attempt's result.");

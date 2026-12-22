@@ -455,10 +455,12 @@ public sealed class ApiTests(Services services) : ApiFixture(services)
         Assert.Equal("X-API-Key", schema.GetProperty("components").GetProperty("securitySchemes").GetProperty("APIKeyHeader").GetProperty("name").GetString());
         var paths = schema.GetProperty("paths");
         Assert.Equal(4, paths.EnumerateObject().Count());
+        Assert.Equal(5, paths.EnumerateObject().Sum(p => p.Value.EnumerateObject().Count()));
         foreach (var path in new[] { Base, Base + "/{job_id}", Base + "/{job_id}/result" })
             foreach (var method in paths.GetProperty(path).EnumerateObject())
             {
                 var entry = Assert.Single(method.Value.GetProperty("security").EnumerateArray());
+                Assert.Single(entry.EnumerateObject());
                 Assert.Empty(entry.GetProperty("APIKeyHeader").EnumerateArray());
                 Assert.True(method.Value.GetProperty("responses").GetProperty("401").GetProperty("content").TryGetProperty("application/problem+json", out _));
             }
@@ -482,6 +484,7 @@ public sealed class ApiTests(Services services) : ApiFixture(services)
             Assert.Equal(summary, operation.GetProperty("summary").GetString());
             Assert.NotEmpty(operation.GetProperty("description").GetString()!);
             var success = operation.GetProperty("responses").GetProperty(method == "post" ? "202" : "200");
+            Assert.NotEmpty(success.GetProperty("content").EnumerateObject());
             foreach (var item in success.GetProperty("content").EnumerateObject())
                 Assert.True(item.Value.TryGetProperty("example", out _));
             if (path != "/healthz") Assert.True(operation.GetProperty("responses").TryGetProperty("429", out _));

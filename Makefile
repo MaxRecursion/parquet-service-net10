@@ -69,7 +69,8 @@ kind-proof:
 	export PROOF_DATA="$$dir" HOME="$$dir" CFFIXED_USER_HOME="$$dir" XDG_DATA_HOME="$$dir/.local/share"; \
 	mkdir -p "$$dir/Library/Application Support" "$$XDG_DATA_HOME"; \
 	case "$(PROOF)" in kill|term) \
-		CSV_MIB=500 $(DOTNET) run --no-cache -p:UseSharedCompilation=false --file scripts/gen_data.cs -- kill_worker ;; \
+		export CSV_MIB=$${CSV_MIB:-500}; \
+		$(DOTNET) run --no-cache -p:UseSharedCompilation=false --file scripts/gen_data.cs -- kill_worker ;; \
 	esac; \
 	$(DOTNET) run --no-cache -p:UseSharedCompilation=false --file scripts/proof_kind.cs -- "$(PROOF)"
 
