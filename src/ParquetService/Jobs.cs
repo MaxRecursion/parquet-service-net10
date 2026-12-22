@@ -14,8 +14,11 @@ internal sealed record Submission(Guid Id, Principal Client, string Format, stri
 
 internal sealed record Job(Guid Id, string ClientId, string State, string CorrelationId, int Attempt,
     string? OutputKey, long? OutputBytes, DateTime? OutputDeletedAt, Dictionary<string, object?> Public,
-    string InputKey, string? TraceParent, string? TraceState, string? ErrorCode, string[]? CommandLine)
+    string InputKey, string? TraceParent, string? TraceState, string? ErrorCode, string[]? CommandLine,
+    DateTime QueuedAt, DateTime? StartedAt, DateTime? FinishedAt)
 {
+    internal string Format => (string)Public["format"]!;
+
     internal static Job Read(NpgsqlDataReader row)
     {
         var id = (Guid)row["id"];
@@ -43,7 +46,8 @@ internal sealed record Job(Guid Id, string ClientId, string State, string Correl
             (int)row["attempt"], row["output_key"] as string, row["output_bytes"] as long?,
             row["output_deleted_at"] as DateTime?, fields, (string)row["input_key"],
             row["traceparent"] as string, row["tracestate"] as string, row["error_code"] as string,
-            row["command"] is string args ? JsonSerializer.Deserialize<string[]>(args) : null);
+            row["command"] is string args ? JsonSerializer.Deserialize<string[]>(args) : null,
+            (DateTime)row["queued_at"], row["started_at"] as DateTime?, row["finished_at"] as DateTime?);
     }
 
     private static readonly string[] PublicColumns = [
@@ -96,8 +100,9 @@ internal static class Jobs
         p.AddWithValue("idempotency_key", NpgsqlDbType.Text, (object?)input.IdempotencyKey ?? DBNull.Value);
         p.AddWithValue("id", input.Id);
         p.AddWithValue("correlation_id", input.CorrelationId);
-        p.AddWithValue("traceparent", NpgsqlDbType.Text, DBNull.Value);
-        p.AddWithValue("tracestate", NpgsqlDbType.Text, DBNull.Value);
+        var headers = Telemetry.Headers();
+        foreach (var key in new[] { "traceparent", "tracestate" })
+            p.AddWithValue(key, NpgsqlDbType.Text, (object?)headers.GetValueOrDefault(key) ?? DBNull.Value);
         p.AddWithValue("input_key", input.InputKey);
         p.AddWithValue("input_bytes", size);
         p.AddWithValue("input_sha256", sha256);
@@ -113,13 +118,23 @@ internal static class Jobs
         return job;
     }
 
+    internal static Dictionary<string, string> DispatchHeaders(string correlationId, string? parent, string? state)
+    {
+        var headers = Telemetry.Headers();
+        if (headers.Count == 0)
+        {
+            if (!string.IsNullOrEmpty(parent)) headers["traceparent"] = parent;
+            if (!string.IsNullOrEmpty(state)) headers["tracestate"] = state;
+        }
+        headers["x-correlation-id"] = correlationId;
+        return headers;
+    }
+
     internal static async Task DispatchAsync(NpgsqlTransaction tx, Job job, TimeSpan delay = default,
         CancellationToken token = default)
     {
         bool queued = job.State == "QUEUED";
-        Dictionary<string, string> headers = new() { ["x-correlation-id"] = job.CorrelationId };
-        if (!string.IsNullOrEmpty(job.TraceParent)) headers["traceparent"] = job.TraceParent;
-        if (!string.IsNullOrEmpty(job.TraceState)) headers["tracestate"] = job.TraceState;
+        var headers = DispatchHeaders(job.CorrelationId, job.TraceParent, job.TraceState);
         object payload = queued ? new { job_id = job.Id } : new
         {
             job_id = job.Id,
@@ -193,7 +208,7 @@ internal static class Jobs
         claim.Parameters.AddWithValue("pod", Pod);
         var job = await ReturningAsync(claim);
         if (job == null) return null;
-        string format = (string)job.Public["format"]!;
+        string format = job.Format;
         var options = (JsonElement)job.Public["options"]!;
         var raw = options.EnumerateObject().ToDictionary(p => p.Name,
             p => p.Value.ValueKind == JsonValueKind.String ? p.Value.GetString()! : p.Value.GetRawText());
@@ -222,7 +237,7 @@ internal static class Jobs
     }
 
     internal static async Task<bool> FinishAsync(NpgsqlTransaction tx, Job job, Outcome result,
-        Log? log = null, CancellationToken token = default)
+        CancellationToken token = default)
     {
         bool queued = result.Retry && job.Attempt < 3;
         string state = queued ? "QUEUED" : result.Error == null ? "SUCCEEDED" : "FAILED";
@@ -266,9 +281,13 @@ internal static class Jobs
         }
         var saved = await ReturningAsync(cmd, token);
         if (saved == null) return false;
-        if (log != null) Log.Write(log, level: "INFO", message: saved.State.ToLowerInvariant());
+        string outcome = saved.State.ToLowerInvariant();
+        if (saved.FinishedAt is DateTime finished)
+            Telemetry.Finished(finished - saved.StartedAt!.Value, saved.Format, outcome);
+        if (Telemetry.Ids != null) Log.Write("parquet_service", "INFO", outcome);
+        if (state == "FAILED") Telemetry.Failed(saved.ErrorCode!);
         if (state == "SUCCEEDED") await EventAsync(tx, saved, "converted", Pod, token);
-        await EventAsync(tx, saved, queued ? "requeued" : saved.State.ToLowerInvariant(), Pod, token);
+        await EventAsync(tx, saved, queued ? "requeued" : outcome, Pod, token);
         await DispatchAsync(tx, saved, delay, token);
         return true;
     }

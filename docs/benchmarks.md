@@ -3,7 +3,25 @@
 These runs used .NET 10 on Apple Silicon with Docker via Colima (6 CPUs,
 12 GiB). Times are observations on this machine.
 
-## Compose · proof 3 (reduced scale only)
+## Compose · proof 3 (full size)
+
+On 2026-12-21, `make proof PROOF=large` ran at the defaults with OTLP enabled
+and otel-lgtm running. The API limit was 512 MiB and the worker limit was 4 GiB.
+All three jobs succeeded on attempt 1. The maximum API peak was 141,844,480
+bytes, below the 300,000,000-byte bound. Python's 2026-12-18 baseline also
+used OTLP. The generators produce different file contents, so the byte counts
+can differ even for the same row counts.
+
+| Input | Input bytes | Rows | Output bytes | Upload to 202 (s) | Upload to success (s) | API peak (bytes) | Python API peak (bytes) | Worker peak (bytes) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| CSV | 524,288,000 | 511,999 | 393,561,981 | 3.03 | 10.87 | 104,390,656 | 139,313,152 | 1,860,612,096 |
+| Base64 JSON | 699,050,722 | 511,999 | 393,561,981 | 4.21 | 15.17 | 141,537,280 | 140,468,224 | 1,860,612,096 |
+| XLSX | 164,475,496 | 85,000 | 164,120,208 | 0.77 | 6.95 | 141,844,480 | 140,468,224 | 1,860,612,096 |
+
+Each upload ran after the previous job completed. Peaks are cumulative across
+the three jobs, so the worker peak set by CSV also appears in the next two rows.
+
+## Compose · proof 3 (reduced scale)
 
 On 2026-12-20 the Compose API had a 512 MiB limit and the worker had 4 GiB.
 Telemetry export was off pending phase e. Python's baseline includes OTLP export.
@@ -21,7 +39,7 @@ The phase c review repeated the reduced run. API peaks were 61,902,848 bytes for
 68,128,768 for JSON and 72,269,824 for XLSX. All three jobs succeeded on attempt 1
 with the same row and byte counts as above.
 
-Run `CSV_MIB=30 XLSX_ROWS=16000 scripts/proof_large.sh` to repeat this check.
+Run `CSV_MIB=30 XLSX_ROWS=16000 scripts/proof_large.sh` to repeat at this scale with export now on.
 Without overrides the script generates a 500 MiB CSV, a JSON envelope around
 the same CSV and an 85,000-row XLSX of at least 150 MiB. The XLSX uses inline
 strings. Workbooks with large shared string tables can use more memory.

@@ -42,7 +42,8 @@ public sealed class ApiTests(Services services) : ApiFixture(services)
         using var chunks = new Chunks(16, true);
         chunks.Headers.ContentType = new(Csv);
         api.DefaultRequestHeaders.Add("X-Correlation-ID", "batch-1");
-        api.DefaultRequestHeaders.Add("traceparent", "00-0123456789abcdef0123456789abcdef-1111222233334444-01");
+        const string trace = "00-0123456789abcdef0123456789abcdef-1111222233334444-01";
+        api.DefaultRequestHeaders.Add("traceparent", trace);
         api.DefaultRequestHeaders.Add("tracestate", "vendor=abc");
         using var response = await api.PostAsync(Base + "?delimiter=tab&filename=a.csv", chunks, Token);
         var job = await JsonAsync(response, 202);
@@ -67,10 +68,14 @@ public sealed class ApiTests(Services services) : ApiFixture(services)
         Assert.Equal(chunks.Digest, Hex(await SHA256.HashDataAsync(stored.ResponseStream, Token)));
         Assert.Equal(true, await stack.SqlAsync("""
             SELECT count(*)=1 AND bool_and(exchange='' AND routing_key='conversions' AND sent_at IS NULL
-                AND payload=jsonb_build_object('job_id',job_id) AND headers='{"x-correlation-id":"batch-1"}'::jsonb
+                AND payload=jsonb_build_object('job_id',job_id)
+                AND headers=jsonb_build_object('x-correlation-id','batch-1','tracestate','vendor=abc',
+                    'traceparent',(SELECT traceparent FROM jobs WHERE id=$1))
                 AND available_at=created_at) FROM outbox WHERE job_id=$1
             """, id));
-        Assert.Equal(true, await stack.SqlAsync("SELECT traceparent IS NULL AND tracestate IS NULL FROM jobs WHERE id=$1", id));
+        string parent = Assert.IsType<string>(await stack.SqlAsync("SELECT traceparent FROM jobs WHERE id=$1 AND tracestate='vendor=abc'", id));
+        Assert.NotEqual(trace, parent);
+        Assert.Equal(trace.Split('-')[1], parent.Split('-')[1]);
         Assert.Equal(true, await stack.SqlAsync("""
             SELECT count(*)=1 AND bool_and(type='received' AND actor=$2 AND attempt=0) FROM job_events WHERE job_id=$1
             """, id, owner));

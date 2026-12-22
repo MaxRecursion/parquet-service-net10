@@ -13,6 +13,7 @@ x-service: &service
     - /scratch:uid=10001,gid=10001
   environment:
     <<: *storage
+    OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT-http://otel-lgtm:4318}
     AMQP_URL: amqp://parquet:local-mq-only@rabbitmq/
     DATABASE_URL: postgresql://parquet:local-db-only@postgres/parquet
     S3_ENDPOINT: http://seaweedfs:8333
@@ -22,6 +23,17 @@ x-service: &service
   mem_limit: 512m
 
 services:
+  otel-lgtm:
+    image: grafana/otel-lgtm:0.44.0@sha256:9fe7517699e00adb1573b52f5c6217813b1360090629e1f115e2d9f5721a53a2
+    mem_limit: 2g
+    ports: ["127.0.0.1:${GRAFANA_PORT:-33000}:3000", "127.0.0.1:${OTLP_PORT:-34318}:4318"]
+    environment:
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+    volumes:
+      - ./deploy/compose/custom.yaml:/otel-lgtm/grafana/conf/provisioning/dashboards/custom.yaml:ro
+      - ./deploy/compose/dashboards:/otel-lgtm/grafana/conf/provisioning/dashboards/custom:ro
+      - ./deploy/compose/alerts.yaml:/otel-lgtm/grafana/conf/provisioning/alerting/parquet.yaml:ro
+
   postgres:
     image: postgres:18.7-trixie@sha256:768da55bc59463b98ff61568830df30af8bd092a37cd58b96de65ce3ceb8b2a1
     mem_limit: 768m

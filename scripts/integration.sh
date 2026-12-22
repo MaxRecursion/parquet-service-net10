@@ -32,31 +32,34 @@ proof_dir=
 trap cleanup EXIT
 if [[ $# -gt 0 ]]; then
     export MAX_UPLOAD_BYTES=734003200
+    export GRAFANA_PORT=43000 OTLP_PORT=44318 OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-lgtm:4318
     proof_dir=$(mktemp -d "$TMPDIR/parquet-net10-proof.XXXXXX")
     export PROOF_DATA="$proof_dir"
     if [[ "$1" == broken_line ]]; then
-        compose up -d --no-build --wait api worker housekeeper
+        compose up -d --no-build --wait api worker housekeeper otel-lgtm
         "$DOTNET_ROOT/dotnet" test --project tests/ParquetService.IntegrationTests --no-restore --minimum-expected-tests 1 -- \
             --filter-method "*FailureTests.BrokenLine"
         exit 0
     fi
     case "$1" in
+        telemetry) method=Telemetry ;;
         rabbit_loss) method=RabbitLoss ;;
         kill_worker) method=KillWorker; export CSV_MIB=${CSV_MIB:-500} ;;
         large) method=Large; export CSV_MIB=${CSV_MIB:-500} XLSX_ROWS=${XLSX_ROWS:-85000} ;;
         *) echo "Unknown proof" >&2; exit 1 ;;
     esac
-    if [[ "$1" != rabbit_loss ]]; then
+    if [[ "$1" == large || "$1" == kill_worker ]]; then
         # The SDK places file-based app builds in the OS local application data directory.
         mkdir -p "$proof_dir/Library/Application Support" "$proof_dir/.local/share"
         CFFIXED_USER_HOME="$proof_dir" HOME="$proof_dir" XDG_DATA_HOME="$proof_dir/.local/share" \
             "$DOTNET_ROOT/dotnet" run --no-cache -p:UseSharedCompilation=false --file scripts/gen_data.cs -- "$1"
     fi
-    compose up -d --no-build --wait api worker housekeeper
+    compose up -d --no-build --wait api worker housekeeper otel-lgtm
     "$DOTNET_ROOT/dotnet" test --project tests/ParquetService.IntegrationTests --no-restore --minimum-expected-tests 1 -- \
         --explicit only --filter-method "*ProofTests.$method"
     exit 0
 fi
+export OTEL_EXPORTER_OTLP_ENDPOINT=""
 compose up -d --no-build --wait api
 api_id=$(compose ps -q api)
 # Even the health check should leave stdout and stderr empty at startup.

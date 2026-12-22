@@ -7,7 +7,7 @@ internal sealed class Log(string correlationId)
 {
     internal string ClientId { get; set; } = "";
     internal string JobId { get; set; } = "";
-    internal string CorrelationId => correlationId;
+    internal string CorrelationId { get; set; } = correlationId;
 
     internal static Log For(HttpContext context)
     {
@@ -22,19 +22,38 @@ internal sealed class Log(string correlationId)
     internal static string Timestamp(DateTime time) => time.ToString(time.Microsecond == 0 && time.Millisecond == 0
         ? "yyyy-MM-dd'T'HH:mm:ss" : "yyyy-MM-dd'T'HH:mm:ss.ffffff", CultureInfo.InvariantCulture);
 
-    internal static void Write(Log? ids = null, int status = 0, string logger = "Microsoft.AspNetCore.Hosting",
-        string level = "ERROR", string? message = null) => Console.WriteLine(Command.Json(new
+    internal static ILogger? Exporter { get; set; }
+
+    internal static void Write(string logger = "Microsoft.AspNetCore.Hosting", string level = "ERROR",
+        string message = "Library diagnostic")
+    {
+        Console.WriteLine(Line(logger, level, message));
+        if (logger != "parquet_service" || Exporter == null) return;
+        var ids = Telemetry.Ids;
+        KeyValuePair<string, object?>[] state = [
+            new("job_id", ids?.JobId ?? ""), new("client_id", ids?.ClientId ?? ""),
+            new("correlation_id", ids?.CorrelationId ?? "")
+        ];
+        Exporter.Log(level == "INFO" ? LogLevel.Information : LogLevel.Error, default, state, null, (_, _) => message);
+    }
+
+    internal static string Line(string logger, string level, string message)
+    {
+        var ids = Telemetry.Ids;
+        var span = Telemetry.Current;
+        return Command.Json(new
         {
             ts = Timestamp(DateTime.UtcNow) + "+00:00",
-            level = status == 0 ? level : "INFO",
-            logger = ids == null ? logger : "parquet_service",
-            msg = message ?? (status == 0 ? "Library diagnostic" : $"HTTP {status}"),
-            trace_id = "00000000000000000000000000000000",
-            span_id = "0000000000000000",
+            level,
+            logger,
+            msg = message,
+            trace_id = span?.TraceId.ToString() ?? "00000000000000000000000000000000",
+            span_id = span?.SpanId.ToString() ?? "0000000000000000",
             job_id = ids?.JobId ?? "",
             client_id = ids?.ClientId ?? "",
             correlation_id = ids?.CorrelationId ?? ""
-        }));
+        });
+    }
 
     internal sealed class Diagnostics : ILoggerProvider
     {

@@ -1,7 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO.Pipelines;
-using System.Text;
 using System.Text.Json;
 using Amazon.Runtime;
 using Amazon.S3;
@@ -107,31 +106,35 @@ internal sealed class Worker(Db db, IAmazonS3 s3, string bucket) : BackgroundSer
             await channel.BasicRejectAsync(message.DeliveryTag, requeue: false);
             return;
         }
-        string correlation = message.BasicProperties.Headers?.TryGetValue("x-correlation-id", out var header) == true
-            && header is byte[] bytes ? Encoding.UTF8.GetString(bytes) : "";
-        var log = new Log(correlation) { JobId = id.ToString() };
-        try
+        var headers = message.BasicProperties.Headers;
+        var ids = new Log(Telemetry.Header(headers, "x-correlation-id") ?? "") { JobId = id.ToString() };
+        await Telemetry.SpanAsync("convert", ActivityKind.Consumer, Telemetry.Extract(headers), ids, async () =>
         {
-            if (await Jobs.ClaimAsync(db, id) is { } job)
+            try
             {
-                log = new(job.CorrelationId) { JobId = id.ToString(), ClientId = job.ClientId };
-                await ProcessAsync(job, log);
+                if (await Jobs.ClaimAsync(db, id) is { } job)
+                {
+                    ids.CorrelationId = job.CorrelationId;
+                    ids.ClientId = job.ClientId;
+                    Telemetry.Claimed(job.StartedAt!.Value - job.QueuedAt, job.Format);
+                    await ProcessAsync(job);
+                }
             }
-        }
-        catch (Exception error)
-        {
-            Log.Write(log, message: error.GetType().Name);
-            await Task.Delay(1000);
-        }
+            catch (Exception error)
+            {
+                Messaging.Error(error);
+                await Task.Delay(1000);
+            }
+        });
         // The database owns retries. Duplicate notifications and failed claims are acked too.
         await channel.BasicAckAsync(message.DeliveryTag, multiple: false);
     }
 
-    private async Task<bool> SaveAsync(Job job, Outcome outcome, Log log, CancellationToken token)
+    private async Task<bool> SaveAsync(Job job, Outcome outcome, CancellationToken token)
     {
         await using var conn = await db.OpenConnectionAsync(token);
         await using var tx = await conn.BeginTransactionAsync(token);
-        bool saved = await Jobs.FinishAsync(tx, job, outcome, log, token);
+        bool saved = await Jobs.FinishAsync(tx, job, outcome, token);
         await tx.CommitAsync(token);
         return saved;
     }
@@ -149,7 +152,7 @@ internal sealed class Worker(Db db, IAmazonS3 s3, string bucket) : BackgroundSer
         _ => null
     };
 
-    private async Task ProcessAsync(Job job, Log log)
+    private async Task ProcessAsync(Job job)
     {
         // This budget is independent of SIGTERM. Losing the lease cancels only the work.
         using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(1500));
@@ -166,12 +169,12 @@ internal sealed class Worker(Db db, IAmazonS3 s3, string bucket) : BackgroundSer
                 if (!await Jobs.RenewAsync(db, job, budget.Token)) return;
             }
             var result = await conversion;
-            if (!await SaveAsync(job, result, log, budget.Token) && result.Output != null)
+            if (!await SaveAsync(job, result, budget.Token) && result.Output != null)
                 await s3.DeleteObjectAsync(bucket, result.Output.Key, budget.Token);
         }
         catch (Exception error) when (Failure(error, budget.IsCancellationRequested) is { } failure)
         {
-            await SaveAsync(job, failure, log, CancellationToken.None);
+            await SaveAsync(job, failure, CancellationToken.None);
         }
         finally
         {

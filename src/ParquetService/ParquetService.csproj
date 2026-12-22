@@ -18,5 +18,8 @@
     <PackageReference Include="Swashbuckle.AspNetCore.SwaggerUI" />
     <InternalsVisibleTo Include="ParquetService.IntegrationTests" />
     <Content Include="../../migrations/*.sql" Link="migrations/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <PackageReference Include="OpenTelemetry" />
+    <PackageReference Include="OpenTelemetry.Exporter.OpenTelemetryProtocol" />
+    <RuntimeHostConfigurationOption Include="System.Net.Http.EnableActivityPropagation" Value="false" />
   </ItemGroup>
 </Project>

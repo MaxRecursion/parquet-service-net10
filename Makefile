@@ -39,7 +39,7 @@ COMPOSE = $(shell if docker compose version >/dev/null 2>&1; then echo docker co
 integration: build
 	COMPOSE="$(COMPOSE)" bash scripts/integration.sh
 up: build
-	$(COMPOSE) -p parquet-net10 up -d --no-build --wait api worker housekeeper
+	$(COMPOSE) -p parquet-net10 up -d --no-build --wait api worker housekeeper otel-lgtm
 down:
 	$(COMPOSE) -p parquet-net10 down
 

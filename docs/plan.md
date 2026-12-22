@@ -61,7 +61,7 @@ Status: approved 2026-12-19. Port of the Python service at MaxRecursion/parquet-
 | openpyxl + defusedxml | a hand-written streaming XLSX reader: `ZipArchive` + `XmlReader` with `DtdProcessing.Prohibit` and no resolver, and size-counting streams against zip bombs |
 | Python's byte scanner for the JSON envelope | the same scanner in C#, decoding base64 incrementally. System.Text.Json can't stream one 700 MB string token, so it can't be used for `data` (rule 4) |
 | Python's `csv` module | a small CSV state machine that reproduces the same error messages and source line numbers |
-| opentelemetry-python | OpenTelemetry .NET with the AspNetCore instrumentation and Npgsql.OpenTelemetry. HttpClient spans and runtime metrics use .NET's built-in sources |
+| opentelemetry-python | OpenTelemetry .NET SDK and OTLP exporter only. Explicit providers and service spans preserve Python's scope without Extensions.Hosting, Instrumentation.AspNetCore or Npgsql.OpenTelemetry |
 | ruff + mypy --strict | `Nullable` on, `TreatWarningsAsErrors`, `AnalysisLevel=latest-recommended`, `EnforceCodeStyleInBuild`, `dotnet format --verify-no-changes` |
 | uv.lock | Central Package Management with transitive pinning, `packages.lock.json`, `dotnet restore --locked-mode`, and `global.json` pinning SDK 10.0.405 with `rollForward: disable` |
 | pytest | xunit.v3 on Microsoft Testing Platform; the unit tests and the Compose integration tests are both ported |
@@ -76,11 +76,12 @@ Status: approved 2026-12-19. Port of the Python service at MaxRecursion/parquet-
 | .NET / ASP.NET Core runtime | 10.0.16 (2026-12-08) | a security release (23 CVEs, including ZIP entry-size validation, which matters for XLSX) |
 | build image | `mcr.microsoft.com/dotnet/sdk:10.0.405-noble@sha256:75e4e163eab3277548a21815b44d3ac4aef3ecfd86150ab7543ba9074555dc2e` | cross-builds for each architecture with `--platform=$BUILDPLATFORM` and `dotnet publish -a $TARGETARCH`; Microsoft doesn't support .NET under QEMU |
 | runtime image | `mcr.microsoft.com/dotnet/aspnet:10.0.16-noble@sha256:48d998547a4ababd526e52f9d11420393ca8671648025978813ec7f46feae8b4` | Ubuntu 24.04 with a shell; see §4.1 |
-| Npgsql, Npgsql.OpenTelemetry | 10.0.4 | 11.0.0 would replace ASP.NET Core 10's own Microsoft.Extensions 10.x libraries with 11.0 versions |
+| Npgsql | 10.0.4 | 11.0.0 would replace ASP.NET Core 10's own Microsoft.Extensions 10.x libraries with 11.0 versions |
 | RabbitMQ.Client | 7.3.1 (2026-12-15) | 7.2.x is end of life, and 7.3.0 fixed amqps hostname checks |
 | AWSSDK.S3, AWSSDK.Core | 4.1.100.2 (2026-12-18) | very new; fallback 4.1.4.4 / 4.1.4 if it misbehaves with SeaweedFS |
 | DuckDB.NET.Data.Full, DuckDB.NET.Bindings.Full | 2.0.1 (2026-12-13) | bundles DuckDB v2.0.1; pins Apache.Arrow 23.0.0 |
-| OpenTelemetry, .Extensions.Hosting, .Exporter.OpenTelemetryProtocol, .Instrumentation.AspNetCore | 1.22.0 | fallback 1.21.0 |
+| OpenTelemetry, OpenTelemetry.Exporter.OpenTelemetryProtocol | 1.22.0 | manual providers for three roles only. No OpenTelemetry.Extensions.Hosting, OpenTelemetry.Instrumentation.AspNetCore or Npgsql.OpenTelemetry because Python disables framework tracing and exports no database spans |
+| System.Diagnostics.DiagnosticSource | 11.0.0 (transitive) | OpenTelemetry.Api requires it on net10.0, replacing the shared framework's 10.0 copy. No separate pin |
 | Microsoft.AspNetCore.OpenApi | 10.0.16 | the `/openapi.json` document |
 | Swashbuckle.AspNetCore.SwaggerUI | 11.0.1 | the `/docs` page, like FastAPI's; no dependencies |
 | xunit.v3 | 4.0.4 | runs on Microsoft Testing Platform v2 (set in `global.json`) |
@@ -129,7 +130,7 @@ nuget.org's vulnerability data (updated 2026-12-19) lists no advisory for any pi
    - On an unexpected admin error, both CLIs exit 1. The .NET CLI prints only the exception type name to avoid exposing parameters. Python prints a traceback (spec-api §13).
    - Only `admin requeue` and `admin replay` require `S3_ENDPOINT`. Python required it for all admin commands when importing the configuration.
    - `admin list` always prints UTC (`+00:00`). Psycopg uses the session `TimeZone`. Output is identical with the shipped UTC Postgres.
-   - RabbitMQ.Client's confirm tracking adds an `x-dotnet-pub-seq-no` header to each message. The app ignores it, and a message still means only "look at this job". The relay doesn't subscribe to RabbitMQ.Client's own tracing, so the stored trace context is kept.
+   - RabbitMQ.Client's confirm tracking adds an `x-dotnet-pub-seq-no` header to each message. The app ignores it, and a message still means only "look at this job". The relay injects its publish span itself because RabbitMQ.Client only injects when its publisher source has listeners.
    - **Broker restart (FS-3, FS-7, C7).** RabbitMQ.Client waits for the delivery handler to return.
      An active job finishes on its current attempt. The worker has no consumer until the job ends
      and recovery completes. Python's aio-pika cancels the job, reconnects sooner and finishes it
@@ -150,6 +151,10 @@ nuget.org's vulnerability data (updated 2026-12-19) lists no advisory for any pi
    - `DATABASE_URL` uses `postgresql://` and accepts libpq query options mapped to Npgsql,
      including `sslmode`, `sslrootcert`, `application_name` and `connect_timeout`. Unsupported
      options fail startup without printing credentials.
+   - An audit write can fail after Kestrel has sent a successful download. Keep the response and log
+     `Download audit failed: <class>` with request ids so the missing event can be investigated.
+     Keep the sanitised `DATABASE_URL` startup error so an unsupported libpq option is diagnosable
+     without logging the connection string.
    - Kestrel's 30 MB default body limit is switched off, and the app enforces `MAX_UPLOAD_BYTES` itself.
    - Header bytes are decoded as Latin-1 as in Starlette, and the query string is parsed by a small parser that keeps duplicates, because `Request.Query` merges them.
 6. **Kept exactly, where .NET differs by default:**
@@ -170,7 +175,28 @@ nuget.org's vulnerability data (updated 2026-12-19) lists no advisory for any pi
    - The tracer provider is always built, so `jobs.traceparent` is set even when export is off.
    - Only the W3C trace-context propagator is used, OTLP goes over http/protobuf, and an empty endpoint means "off".
    - The request span is parented on the incoming trace context, because ASP.NET Core otherwise starts its own.
-   - Errors are logged with the exception class name only, as now.
+   - Subscribe only to `parquet_service.telemetry`. Python pinned FastAPI instrumentation
+     but disabled it. ASP.NET Core instrumentation would duplicate the POST and expose HTTP
+     metadata. Python emits no HTTP, S3, Postgres, RabbitMQ client or runtime instrumentation.
+     Build providers directly for the three long-lived roles. Disable
+     `System.Net.Http.EnableActivityPropagation` because HttpClient would otherwise send
+     the current trace to S3 even without listeners. Boto3 sends none.
+   - Use `Dns.GetHostName()` for the full nodename like Python's `os.uname()`. MachineName
+     truncates at a dot. Omit service.version. The SDK supplies its own `telemetry.sdk.*`
+     values and sends a numeric log severity alongside the text where Python sent only text.
+     The logging provider uses .NET level names (`Information`, `Error`) as severity text
+     and exposes no public setter for it. Stdout retains `INFO` and `ERROR`.
+     Invalid tracestate and export failures go to EventSource in .NET, so they do not
+     produce Python's OpenTelemetry logger lines with `Library diagnostic`.
+   - Kestrel's request span includes result streaming because the middleware awaits the
+     whole handler. Python ended at headers. A failure after headers aborts the response
+     and retains the HTTP status log without marking the span as an error. An unhandled
+     exception before headers marks the span as Error without details, then produces one
+     diagnostic outside the span and the 500 problem. Library category and exception
+     class names follow .NET. JSON stdout uses compact separators.
+   - Finish duration and failure count are recorded before commit like Python, so a
+     later rollback does not retract them. The passive probes remain independent per
+     §4.4 so one failed probe cannot suppress the other's result.
 
 ## 5. Risks
 
@@ -554,25 +580,115 @@ Anything I can't run goes under "Not verified", as before.
     unfinished upload, 48 held uploads with 64 slots all got 100 then 202, and an
     upload waiting 44 s on lock 714128 got 202 with no orphan. Nothing was left running.
 
-**Next** is phase e.
+- **Phase e: done** (2026-12-21). Added correlated JSON logs, W3C spans, the eight
+  metrics and optional OTLP over HTTP/protobuf. There are 4,537 C# lines under
+  `src/` excluding SDK output. Compose starts the pinned otel-lgtm 0.44.0 image
+  with a 2 GiB limit, anonymous Viewer access and loopback ports 33000 and 34318.
+  The dashboard, provider and alert files matched Python byte for byte with `cmp`.
+  - **Locks.** Regenerated all three locks with `restore --force-evaluate`.
+    All gained `OpenTelemetry`, `OpenTelemetry.Exporter.OpenTelemetryProtocol`,
+    `OpenTelemetry.Api` and `OpenTelemetry.Api.ProviderBuilderExtensions` at 1.22.0
+    and `System.Diagnostics.DiagnosticSource` 11.0.0. The last is required by
+    OpenTelemetry.Api for net10.0 and replaces the shared framework's 10.0 copy.
+    Only the first two are direct dependencies. Both test locks also gained
+    the following 10.0.0 entries supplied to the app by ASP.NET Core, with no
+    extra pins. They are `Microsoft.Extensions.Configuration`,
+    `Microsoft.Extensions.Configuration.Abstractions`, `Microsoft.Extensions.Configuration.Binder`,
+    `Microsoft.Extensions.Configuration.EnvironmentVariables`, `Microsoft.Extensions.DependencyInjection`,
+    `Microsoft.Extensions.Diagnostics.Abstractions`, `Microsoft.Extensions.Logging`,
+    `Microsoft.Extensions.Logging.Configuration`, `Microsoft.Extensions.Options`,
+    `Microsoft.Extensions.Options.ConfigurationExtensions` and `Microsoft.Extensions.Primitives`.
+  - **Scope.** Build and dispose providers directly in api, worker and housekeeper.
+    Omitted OpenTelemetry.Extensions.Hosting, OpenTelemetry.Instrumentation.AspNetCore
+    and Npgsql.OpenTelemetry to keep Python's explicit span boundaries and avoid
+    duplicate requests and database telemetry. Disable HttpClient activity propagation
+    so S3 never receives a trace header from the active span. See §4.8 for SDK and
+    streaming differences. The tracer stays on without export. Dispatch uses the
+    current span or the stored job context for recovery and admin requeue.
+    Each publish ends at confirmation before the outbox update. The worker's
+    convert span ends before ack. Only service messages go to Loki.
+  - **Measurements.** Record input size only on creation, wait after claim, and
+    duration and failures inside the finish transaction. Every 15 s the housekeeper
+    records a successful dead-letter probe, runs recovery, then queries state totals
+    and the oldest queued job and unsent dispatch. The SDK exports cumulative
+    metrics every 5 s. Unitless instruments keep Python's names and bucket bounds.
+  - **Checks.** Locked `make restore` and `make check` passed on macOS arm64 with
+    clean formatting, zero warnings, 313 unit tests and the proof runner checks.
+    Compose config, shell syntax and the linux/arm64 image build passed.
+    `make integration` passed the migration round trip, 61 pre-consumer and 10
+    worker and broker cases with export off. Multipart receipt stored a new span
+    in the caller's trace and the exact three dispatch headers.
+  - **Proofs with export on.** All proof stacks used Grafana on 43000 and OTLP
+    on 44318. Proof 4 killed the worker during the default 500 MiB conversion.
+    Attempt 2 produced 511,999 rows, six events in order and only `attempt-2.parquet`.
+    Proof 5 wiped RabbitMQ, recovered the lost dispatch and finished both jobs
+    on attempt 1. Proof 9 rejected the CSV on attempt 1 with `csv_field_count` at line 3
+    and omitted the private value. All three scripts passed.
+  - **Telemetry proof.** `make proof PROOF=telemetry` passed. The successful CSV
+    retained `vendor=proof` and `proof` in the completion headers. Every API and
+    worker stdout line parsed as JSON without the key or cell. The first matching
+    rows had the correct client, correlation and span ids. Tempo showed exactly
+    one POST, dispatch publish, convert and completion publish in parent order.
+    Loki found both services by trace id. After a second CSV failed, Prometheus
+    listed all 14 parquet names and returned queue wait and conversion counts
+    and oldest unsent age. Grafana returned the dashboard and four rule uids.
+  - **Full-size proof 3 and TPC-5.** Before the run `df -h ~` showed 16 GiB free
+    and `docker system df` showed 35.69 GB of images. With export on and otel-lgtm
+    up, `make proof PROOF=large` passed at the defaults. CSV and its base64 JSON
+    each yielded 511,999 rows and the 164,475,496-byte XLSX yielded 85,000.
+    All succeeded on attempt 1. The maximum API peak was 141,844,480 bytes,
+    below 300,000,000. See [benchmarks](benchmarks.md) for both scales and
+    Python's API peaks.
+  - **Manual Compose check.** `make up` and `admin create demo` passed with the
+    standalone `docker-compose` client. A valid CSV succeeded and a broken CSV
+    failed with `csv_field_count`, both on attempt 1. For trace
+    `23d43fde11bf4132be985f129392ab75`, the Tempo response gave these linked
+    spans, in parent order. All had the three id attributes.
+
+    | Service | Name | parentSpanId | spanId |
+    | --- | --- | --- | --- |
+    | api | POST /v1/conversions | `Q2T9Nn7R8tM=` | `YR3rEgQYO44=` |
+    | housekeeper | publish | `YR3rEgQYO44=` | `1j8GjtnNBCU=` |
+    | worker | convert | `1j8GjtnNBCU=` | `hFhPmwcAN78=` |
+    | housekeeper | publish | `hFhPmwcAN78=` | `NCvQr3DG7/s=` |
+
+    The two curl queries returned these Prometheus names and queue wait bucket `le` values.
+
+    ```text
+    ["parquet_conversion_seconds_bucket","parquet_conversion_seconds_count","parquet_conversion_seconds_sum",
+     "parquet_dead_letters","parquet_failures_total","parquet_input_bytes_bucket","parquet_input_bytes_count",
+     "parquet_input_bytes_sum","parquet_jobs","parquet_oldest_queued_job_seconds","parquet_outbox_oldest_unsent_seconds",
+     "parquet_queue_wait_seconds_bucket","parquet_queue_wait_seconds_count","parquet_queue_wait_seconds_sum"]
+    ["0","5","10","25","50","75","100","250","500","750","1000","2500","5000","7500","10000","+Inf"]
+    ```
+
+    Grafana returned `"Parquet conversions"` and
+    `["parquet-dead","parquet-failures","parquet-outbox","parquet-queue"]`.
+    The otel-lgtm container started at `2026-12-21T02:15:46.128913442Z`.
+    All four rules in `"Conversions"` showed `"interval":60` for the group and
+    `"health":"ok","lastEvaluation":"2026-12-21T02:17:00Z","state":"inactive"`.
+    `docker-compose -p parquet-net10 down -v` removed the stack and volumes.
+
+**Next** is phase f.
 
 ## Not verified
 
+- Phase e had no independent adversarial review: the review agents stopped on a usage
+  limit. Claude reran `make check` (313 tests), `make integration` (61 + 10), proofs 3
+  (full size; API peak at most 144,093,184 bytes), 4, 5, 9 and telemetry, and the
+  347-case API differential (337 identical, 0 hard differences), and read the diff
+  against the Python telemetry code.
 - Phase d exercised Expect directly against Kestrel. Gateway behaviour stays in
   phase f. The four-way race used one API process. The two-process checks covered
   shared buckets, replay, capacity and independent slots. No lost commit reply
-  or storage delete failure was injected. The initial phase d proof 4 used
-  128 MiB. The reviewer also reported a 500 MiB run before these fixes.
-  Proofs 4, 5 and 9 were not rerun for the review fixes.
-- Full-size proof 3 was deliberately skipped for disk space. The reduced run does
-  not establish the API memory bound for 500 MiB CSV, its base64 JSON or ≥150 MiB
-  XLSX. The 900 s and 1500 s deadlines and the full 1190 s shutdown window were
+  or storage delete failure was injected.
+- The four Grafana rules loaded and evaluated successfully. They were never
+  forced to fire. Proof 3 measured sequential uploads. Peak memory with eight concurrent full-size uploads remains unverified.
+- The 900 s and 1500 s deadlines and the full 1190 s shutdown window were
   not exercised to expiry. Live S3 timeouts and aged multipart and orphan cleanup
   were not tested in this pass. The UUID tests cover key parsing without aging objects.
-- **TPC-5 (phase e).** Reduced proof 3 ran without telemetry export. Repeat with OTLP
-  enabled before comparing API peaks with Python. The AMQP checks used plain loopback
-  connections, with no broker TLS test.
-- Phases b through d ran locally. Hosted Actions and linux/amd64 remain unverified.
+- The AMQP checks used plain loopback connections, with no broker TLS test.
+- Hosted Actions ran the check and integration jobs for phases b to d; they do not run the proofs.
   The review checked connection option mapping and connected with `sslmode=disable`. It did
   not exercise a TLS-enabled database or certificate validation.
 

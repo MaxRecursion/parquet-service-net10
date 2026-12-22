@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 using Amazon.S3;
 using Microsoft.AspNetCore.Http.Features;
@@ -85,6 +86,7 @@ internal static class Endpoints
                 ctx.Response.Headers.Connection = "close";
                 Log.For(ctx).JobId = job.Id.ToString();
             }
+            else Telemetry.Input((long)job.Public["input_bytes"]!, input.Format);
             ctx.Response.Headers.Location = $"{Base}/{job.Id}";
             await Problems.JsonAsync(ctx, job.Public, 202);
         }).WithName("Submit");
@@ -163,7 +165,7 @@ internal static class Endpoints
         }
         catch (Exception error)
         {
-            Log.Write(Log.For(ctx), message: $"Download audit failed: {error.GetType().Name}");
+            Log.Write("parquet_service", message: $"Download audit failed: {error.GetType().Name}");
         }
     }
 
@@ -173,10 +175,29 @@ internal static class Endpoints
         (path.StartsWith(Base + "/", StringComparison.Ordinal) &&
          (path.LastIndexOf('/') == Base.Length || path.EndsWith("/result", StringComparison.Ordinal)));
 
-    private static async Task ObserveAsync(HttpContext ctx, RequestDelegate next)
+    internal static string SpanName(string method, string path) => path == Base ? $"{method} {Base}" : method;
+
+    internal static async Task ObserveAsync(HttpContext ctx, RequestDelegate next)
     {
-        var ids = Log.For(ctx);
         string path = ctx.Request.Path.Value ?? "";
+        try
+        {
+            await Telemetry.SpanAsync(SpanName(ctx.Request.Method, path), ActivityKind.Server,
+                Telemetry.Extract(ctx.Request.Headers), Log.For(ctx), async () =>
+                {
+                    await RespondAsync(ctx, next, path);
+                    if (path != "/healthz") Log.Write("parquet_service", "INFO", $"HTTP {ctx.Response.StatusCode}");
+                });
+        }
+        catch (Exception error) when (!ctx.Response.HasStarted)
+        {
+            Log.Write();
+            await Problems.SendAsync(ctx, error);
+        }
+    }
+
+    private static async Task RespondAsync(HttpContext ctx, RequestDelegate next, string path)
+    {
         try
         {
             if (ctx.Features.Get<IHttpRequestFeature>()?.RawTarget.Length > MaxTargetBytes)
@@ -195,12 +216,8 @@ internal static class Endpoints
         catch (Exception error)
         {
             if (ctx.Response.HasStarted) { ctx.Abort(); return; }
+            if (Problems.Code(ctx, error) == "internal_error") throw;
             await Problems.SendAsync(ctx, error);
-            if (ctx.Response.StatusCode == 500) Log.Write();
-        }
-        finally
-        {
-            if (path != "/healthz") Log.Write(ids, ctx.Response.StatusCode);
         }
     }
 }

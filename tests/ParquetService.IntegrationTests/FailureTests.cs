@@ -98,7 +98,7 @@ public sealed partial class FailureTests(Services stack) : IClassFixture<Service
         HashSet<string> ids = [];
         for (int i = 0; i < 2; i++)
         {
-            await Messaging.PublishAsync(channel, new(1, "", queue, jsonb, """{"x-correlation-id":"abc"}"""), Token);
+            await Messaging.PublishAsync(channel, new(1, "", queue, jsonb, """{"x-correlation-id":"abc"}""", Guid.NewGuid(), "test"), Token);
             using var response = await management.PostAsJsonAsync(
                 new Uri($"http://127.0.0.1:45672/api/queues/%2F/{queue}/get"),
                 new { count = 1, ackmode = "ack_requeue_false", encoding = "base64" }, Token);

@@ -43,18 +43,20 @@ internal static class Problems
         return ctx.Response.Body.WriteAsync(bytes).AsTask();
     }
 
+    internal static string Code(HttpContext ctx, Exception error) => error switch
+    {
+        ConversionError e => e.Code,
+        NpgsqlException or TimeoutException => "database_unavailable",
+        BadHttpRequestException { StatusCode: 400 or 408 } => "disconnected",
+        IOException or OperationCanceledException when ctx.RequestAborted.IsCancellationRequested => "disconnected",
+        AmazonServiceException or AmazonClientException or HttpRequestException or IOException
+            or OperationCanceledException => "storage_unavailable",
+        _ => "internal_error"
+    };
+
     internal static Task SendAsync(HttpContext ctx, Exception error)
     {
-        string code = error switch
-        {
-            ConversionError e => e.Code,
-            NpgsqlException or TimeoutException => "database_unavailable",
-            BadHttpRequestException { StatusCode: 400 or 408 } => "disconnected",
-            IOException or OperationCanceledException when ctx.RequestAborted.IsCancellationRequested => "disconnected",
-            AmazonServiceException or AmazonClientException or HttpRequestException or IOException
-                or OperationCanceledException => "storage_unavailable",
-            _ => "internal_error"
-        };
+        string code = Code(ctx, error);
         var (status, title, _, _) = Catalogue[code];
         ctx.Response.Clear();
         if (status is 413 or 422 && ctx.Features.Get<IHttpResponseFeature>() is { } response) response.ReasonPhrase = title;

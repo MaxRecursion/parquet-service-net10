@@ -6,6 +6,7 @@ using ParquetService.Convert;
 
 try
 {
+    using var telemetry = args is ["api" or "worker" or "housekeeper"] ? Telemetry.Start(args[0]) : null;
     switch (args)
     {
         case ["admin", ..]: return await Admin.RunAsync(args[1..]);

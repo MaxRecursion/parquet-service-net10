@@ -46,7 +46,7 @@ internal sealed class Housekeeper(Db db, IAmazonS3 s3, string bucket) : Backgrou
                 {
                     await Messaging.WaitForRecoveryAsync(connection, timeout.Token);
                     var ready = CountAsync("conversions");
-                    await CountAsync("conversions.dead");
+                    if (await CountAsync("conversions.dead") is uint dead) Telemetry.Dead.Record(dead);
                     empty = await ready == 0;
                 }
                 catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested)
@@ -75,7 +75,25 @@ internal sealed class Housekeeper(Db db, IAmazonS3 s3, string bucket) : Backgrou
                 }
             }
             await Jobs.RecoverAsync(db, empty);
+            await GaugesAsync(db);
         }
+    }
+
+    private static async Task GaugesAsync(Db db)
+    {
+        await using var conn = await db.OpenConnectionAsync();
+        await using var cmd = new NpgsqlCommand("SELECT jobs.state, count(*) FROM jobs GROUP BY jobs.state", conn);
+        Dictionary<string, long> counts = [];
+        await using (var rows = await cmd.ExecuteReaderAsync())
+            while (await rows.ReadAsync()) counts.Add(rows.GetString(0), rows.GetInt64(1));
+        foreach (var state in new[] { "QUEUED", "RUNNING", "SUCCEEDED", "FAILED" })
+            Telemetry.Count(counts.GetValueOrDefault(state), state);
+
+        static double Age(object? oldest) => oldest is DateTime time ? Math.Max(0, (DateTime.UtcNow - time).TotalSeconds) : 0;
+        cmd.CommandText = "SELECT min(jobs.queued_at) FROM jobs WHERE jobs.state = 'QUEUED'";
+        Telemetry.Queued.Record(Age(await cmd.ExecuteScalarAsync()));
+        cmd.CommandText = "SELECT min(outbox.created_at) FROM outbox WHERE outbox.sent_at IS NULL";
+        Telemetry.Unsent.Record(Age(await cmd.ExecuteScalarAsync()));
     }
 
     private static async Task LoopAsync(int seconds, Func<Task> work, CancellationToken stop)
@@ -103,7 +121,8 @@ internal sealed class Housekeeper(Db db, IAmazonS3 s3, string bucket) : Backgrou
         List<Delivery> batch = [];
         await using (var rows = await ready.ExecuteReaderAsync(stop))
             while (await rows.ReadAsync(stop))
-                batch.Add(new(rows.GetInt64(0), rows.GetString(2), rows.GetString(3), rows.GetString(4), rows.GetString(5)));
+                batch.Add(new(rows.GetInt64(0), rows.GetString(2), rows.GetString(3), rows.GetString(4), rows.GetString(5),
+                    rows.GetGuid(1), rows.GetString(10)));
 
         foreach (var row in batch)
         {

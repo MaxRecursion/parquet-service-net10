@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -6,7 +7,7 @@ using RabbitMQ.Client;
 
 namespace ParquetService;
 
-internal sealed record Delivery(long Id, string Exchange, string Route, string Payload, string Headers);
+internal sealed record Delivery(long Id, string Exchange, string Route, string Payload, string Headers, Guid JobId, string ClientId);
 
 internal static class Messaging
 {
@@ -118,18 +119,23 @@ internal static class Messaging
     internal static async Task PublishAsync(IChannel channel, Delivery row, CancellationToken stop)
     {
         var headers = JsonSerializer.Deserialize<Dictionary<string, string>>(row.Headers)!;
-        var properties = new BasicProperties
+        var ids = new Log(headers["x-correlation-id"]) { JobId = row.JobId.ToString(), ClientId = row.ClientId };
+        await Telemetry.SpanAsync("publish", ActivityKind.Producer, Telemetry.Extract(headers), ids, async () =>
         {
-            MessageId = Guid.NewGuid().ToString("N"),
-            DeliveryMode = DeliveryModes.Persistent,
-            ContentType = "application/json",
-            Headers = headers.ToDictionary(p => p.Key, p => (object?)p.Value)
-        };
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop);
-        timeout.CancelAfter(TimeSpan.FromSeconds(10));
-        // With tracking enabled, returns and negative confirms both throw.
-        await channel.BasicPublishAsync(row.Exchange, row.Route, mandatory: true, properties,
-            Body(row.Payload), timeout.Token);
+            foreach (var (name, value) in Telemetry.Headers()) headers[name] = value;
+            var properties = new BasicProperties
+            {
+                MessageId = Guid.NewGuid().ToString("N"),
+                DeliveryMode = DeliveryModes.Persistent,
+                ContentType = "application/json",
+                Headers = headers.ToDictionary(p => p.Key, p => (object?)p.Value)
+            };
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop);
+            timeout.CancelAfter(TimeSpan.FromSeconds(10));
+            // With tracking enabled, returns and negative confirms both throw.
+            await channel.BasicPublishAsync(row.Exchange, row.Route, mandatory: true, properties,
+                Body(row.Payload), timeout.Token);
+        });
     }
 
     // jsonb supplies json.dumps separators and key order. Escape each UTF-16

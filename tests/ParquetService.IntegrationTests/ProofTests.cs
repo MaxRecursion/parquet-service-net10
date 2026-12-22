@@ -7,7 +7,7 @@ using static ParquetService.IntegrationTests.Services;
 namespace ParquetService.IntegrationTests;
 
 // Only the proof scripts select these tests. Each gets its own disposable project.
-public sealed class ProofTests(Services stack, ITestOutputHelper output) : IClassFixture<Services>
+public sealed partial class ProofTests(Services stack, ITestOutputHelper output) : IClassFixture<Services>
 {
     private static CancellationToken Token => TestContext.Current.CancellationToken;
     private static void Success(JsonElement job, int rows, int attempt = 1)
